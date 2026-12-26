@@ -1,0 +1,413 @@
+package com.manish.dost
+
+import android.Manifest
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.net.Uri
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.app.SearchManager
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.os.BatteryManager
+import android.provider.AlarmClock
+import android.provider.Settings
+import android.telephony.SmsManager
+import java.util.Locale
+
+/** Fixed Hindi/English voice commands. No AI API key is needed. */
+class CommandProcessor(private val context: Context) {
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    init {
+        tts = TextToSpeech(context.applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val hindi = Locale("hi", "IN")
+                val result = tts?.setLanguage(hindi)
+                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.language = Locale.ENGLISH
+                }
+                ttsReady = true
+            }
+        }
+    }
+
+    fun speak(text: String) {
+        if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dost")
+    }
+
+    fun shutdown() {
+        tts?.stop(); tts?.shutdown()
+    }
+
+    /** Returns true if the text was understood as a command. */
+    fun handle(raw: String): Boolean {
+        val text = raw.lowercase(Locale.ROOT).trim()
+        val cmd = text
+            .replace("hey dost", "").replace("हे दोस्त", "").replace("हेलो दोस्त", "")
+            .replace("dost", "").replace("दोस्त", "").trim()
+
+        if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
+            sendSms(cmd); return true
+        }
+        return when {
+            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "लाइट") -> {
+                val on = !containsAny(cmd, "off", "band", "बंद", "बुझा")
+                setTorch(on); true
+            }
+            containsAny(cmd, "lock", "लॉक", "बंद करो phone", "phone बंद", "फ़ोन बंद", "फोन बंद") -> {
+                lockPhone(); true
+            }
+            containsAny(cmd, "music", "गाना", "म्यूजिक", "संगीत", "song") -> {
+                playMusic(cmd); true
+            }
+            containsAny(cmd, "call", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ", "कॉल", "phone karo", "फोन करो") -> {
+                val name = extractName(cmd, listOf("call", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ", "कॉल करो", "कॉल", "phone karo", "फोन करो", "को", "ko"))
+                callContact(name); true
+            }
+            containsAny(cmd, "खोलो", "open", "kholo", "चालू करो") -> {
+                val name = extractName(cmd, listOf("खोलो", "open", "kholo", "चालू करो", "app", "ऐप"))
+                openApp(name); true
+            }
+            containsAny(cmd, "help", "मदद", "क्या कर सकते", "क्या-क्या") -> { help(); true }
+            containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
+                speak("मैं दोस्त हूँ, मनीष का personal assistant"); true
+            }
+            containsAny(cmd, "मेरा नाम") -> { speak("आपका नाम मनीष कुमार वर्मा है"); true }
+            containsAny(cmd, "joke", "चुटकुला", "हँसाओ", "हंसाओ") -> { joke(); true }
+            containsAny(cmd, "battery", "बैटरी", "चार्ज कितना") -> { battery(); true }
+            containsAny(cmd, "तारीख", "date", "आज कौन सा दिन", "कौन सा दिन") -> {
+                val d = java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Locale("hi", "IN")).format(java.util.Date())
+                speak("आज $d है"); true
+            }
+            containsAny(cmd, "time", "समय", "कितने बजे") -> {
+                val now = java.text.SimpleDateFormat("h:mm a", Locale("hi", "IN")).format(java.util.Date())
+                speak("अभी $now बजे हैं"); true
+            }
+            containsAny(cmd, "alarm", "अलार्म") -> { setAlarm(cmd); true }
+            containsAny(cmd, "timer", "टाइमर", "reminder", "रिमाइंडर", "याद दिला") -> { setTimer(cmd); true }
+            containsAny(cmd, "volume", "आवाज़", "आवाज", "sound") -> { volume(cmd); true }
+            containsAny(cmd, "brightness", "रोशनी", "चमक") -> { brightness(cmd); true }
+            containsAny(cmd, "camera", "कैमरा", "photo खींच", "फोटो") -> {
+                try {
+                    context.startActivity(Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); speak("Camera खोल रहा हूँ")
+                } catch (e: Exception) { speak("Camera खुल नहीं पाया") }
+                true
+            }
+            containsAny(cmd, "wifi", "wi-fi", "वाईफाई", "वाई-फाई") -> {
+                openSettings(Settings.ACTION_WIFI_SETTINGS, "Wi-Fi settings खोल रहा हूँ"); true
+            }
+            containsAny(cmd, "bluetooth", "ब्लूटूथ") -> {
+                openSettings(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth settings खोल रहा हूँ"); true
+            }
+            containsAny(cmd, "notification", "नोटिफिकेशन") -> {
+                val latest = DostNotificationListener.latest
+                if (latest.isNullOrBlank()) speak("कोई notification नहीं है, या notification access चालू नहीं है। Settings में जाकर दोस्त को notification access दो")
+                else speak("आखिरी notification: $latest")
+                true
+            }
+            containsAny(cmd, "sms", "message भेज", "मैसेज भेज", "संदेश भेज") -> { sendSms(cmd); true }
+            containsAny(cmd, "youtube पर", "youtube में") && containsAny(cmd, "search", "ढूंढ", "ढूँढ", "देख") -> {
+                val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "search करो", "search", "ढूंढो", "ढूँढो", "देखो"))
+                searchWeb(q, youtube = true); true
+            }
+            containsAny(cmd, "search", "google पर", "ढूंढ", "ढूँढ") -> {
+                val q = extractName(cmd, listOf("search करो", "search", "google पर", "google", "ढूंढो", "ढूँढो"))
+                searchWeb(q, youtube = false); true
+            }
+            else -> false
+        }
+    }
+
+    private fun containsAny(text: String, vararg words: String) = words.any { text.contains(it) }
+
+    private fun extractName(cmd: String, remove: List<String>): String {
+        var name = cmd
+        for (w in remove) name = name.replace(w, " ")
+        return name.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun setTorch(on: Boolean) {
+        try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull { camId ->
+                cm.getCameraCharacteristics(camId)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (id == null) { speak("इस phone में flashlight नहीं मिली"); return }
+            cm.setTorchMode(id, on)
+            speak(if (on) "Flashlight चालू कर दी" else "Flashlight बंद कर दी")
+        } catch (e: Exception) {
+            speak("Flashlight चालू नहीं हो पाई")
+        }
+    }
+
+    private fun lockPhone() {
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val admin = ComponentName(context, DostDeviceAdminReceiver::class.java)
+        if (dpm.isAdminActive(admin)) {
+            speak("Phone lock कर रहा हूँ")
+            dpm.lockNow()
+        } else {
+            speak("पहले app में Device Admin permission चालू करो, तभी phone lock होगा")
+        }
+    }
+
+    private fun callContact(name: String) {
+        if (name.isBlank()) { speak("किसे phone लगाऊँ, नाम बोलो"); return }
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
+            context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            speak("पहले contacts और call की permission दो"); return
+        }
+        var number: String? = null
+        var foundName: String? = null
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            null, null, null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val display = cursor.getString(0) ?: continue
+                if (display.lowercase(Locale.ROOT).contains(name) || name.contains(display.lowercase(Locale.ROOT))) {
+                    foundName = display
+                    number = cursor.getString(1)
+                    break
+                }
+            }
+        }
+        if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
+        speak("$foundName को phone लगा रहा हूँ")
+        val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
+    private fun openApp(name: String) {
+        if (name.isBlank()) { speak("कौन सा app खोलूँ, नाम बोलो"); return }
+        val pm = context.packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(launcher, 0)
+        val match = apps.firstOrNull {
+            it.loadLabel(pm).toString().lowercase(Locale.ROOT).contains(name)
+        }
+        if (match == null) { speak("$name नाम का app नहीं मिला"); return }
+        val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+        if (launch == null) { speak("App खुल नहीं पाया"); return }
+        speak("${match.loadLabel(pm)} खोल रहा हूँ")
+        context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun playMusic(cmd: String) {
+        // Try the system "play from search" intent first, then known music apps.
+        val query = extractName(cmd, listOf("music", "गाना", "म्यूजिक", "संगीत", "song", "चलाओ", "बजाओ", "play"))
+        try {
+            val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                if (query.isNotBlank()) putExtra("query", query)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            speak("Music चला रहा हूँ")
+            return
+        } catch (e: Exception) { /* fall through */ }
+        for (pkg in listOf("com.spotify.music", "com.google.android.apps.youtube.music", "com.jio.media.jiobeats")) {
+            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                speak("Music app खोल रहा हूँ")
+                context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            }
+        }
+        speak("कोई music app नहीं मिला")
+    }
+
+    private fun help() = speak(
+        "मैं ये कर सकता हूँ: flashlight on-off, phone lock, किसी को phone लगाना, app खोलना, " +
+        "music चलाना, alarm और timer लगाना, समय और तारीख बताना, battery बताना, " +
+        "volume और brightness बदलना, camera खोलना, Google और YouTube पर search, " +
+        "SMS भेजना, notification पढ़ना और चुटकुला सुनाना। बस बोलिए, Hey दोस्त")
+
+    private fun joke() {
+        val jokes = listOf(
+            "टीचर: पप्पू, बताओ सबसे तेज़ क्या होता है? पप्पू: बिजली का bill, आता बाद में है, डर पहले लगता है!",
+            "डॉक्टर: तुम्हें आराम की सख्त ज़रूरत है। मरीज़: तो फिर bill भी आराम से ही भरूँगा!",
+            "एक आदमी दुकान पर गया और बोला, भाई साहब, नींद की गोली दो, लेकिन हल्की वाली, मुझे सुबह उठना भी है!")
+        speak(jokes.random())
+    }
+
+    private fun battery() {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0) level * 100 / scale else -1
+        val charging = (intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1) ==
+            BatteryManager.BATTERY_STATUS_CHARGING
+        if (pct < 0) speak("Battery की जानकारी नहीं मिली")
+        else speak("Battery $pct percent है" + if (charging) " और charge हो रही है" else "")
+    }
+
+    private fun parseNumbers(cmd: String): List<Int> {
+        val hindiDigits = mapOf('०' to '0','१' to '1','२' to '2','३' to '3','४' to '4',
+            '५' to '5','६' to '6','७' to '7','८' to '8','९' to '9')
+        val normalized = cmd.map { hindiDigits[it] ?: it }.joinToString("")
+        return Regex("\\d+").findAll(normalized).map { it.value.toInt() }.toList()
+    }
+
+    private fun setAlarm(cmd: String) {
+        val nums = parseNumbers(cmd)
+        if (nums.isEmpty()) { speak("कितने बजे का alarm लगाऊँ, समय बोलो, जैसे सुबह पाँच बजे"); return }
+        var hour = nums[0]; val minute = if (nums.size > 1) nums[1] else 0
+        if (containsAny(cmd, "शाम", "रात", "दोपहर", "pm") && hour < 12) hour += 12
+        if (containsAny(cmd, "सुबह", "am") && hour == 12) hour = 0
+        try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour % 24)
+                putExtra(AlarmClock.EXTRA_MINUTES, minute % 60)
+                putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त alarm")
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            speak("${hour % 24} बजकर ${minute % 60} मिनट का alarm लगा रहा हूँ")
+        } catch (e: Exception) { speak("Alarm लग नहीं पाया") }
+    }
+
+    private fun setTimer(cmd: String) {
+        val nums = parseNumbers(cmd)
+        if (nums.isEmpty()) { speak("कितने मिनट का timer लगाऊँ, बोलो"); return }
+        var seconds = nums[0] * 60
+        if (containsAny(cmd, "second", "सेकंड")) seconds = nums[0]
+        if (containsAny(cmd, "घंटा", "hour")) seconds = nums[0] * 3600
+        try {
+            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त timer")
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            speak("Timer लगा रहा हूँ")
+        } catch (e: Exception) { speak("Timer लग नहीं पाया") }
+    }
+
+    private fun volume(cmd: String) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        when {
+            containsAny(cmd, "mute", "बंद", "चुप", "silent") -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                speak("आवाज़ बंद कर दी")
+            }
+            containsAny(cmd, "कम", "down", "धीरे", "घटा") -> {
+                repeat(3) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI) }
+                speak("आवाज़ कम कर दी")
+            }
+            else -> {
+                repeat(3) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI) }
+                speak("आवाज़ बढ़ा दी")
+            }
+        }
+    }
+
+    private fun brightness(cmd: String) {
+        if (!Settings.System.canWrite(context)) {
+            speak("Brightness बदलने के लिए settings में दोस्त को permission दो")
+            try {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) { }
+            return
+        }
+        val current = try {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        } catch (e: Exception) { 128 }
+        val delta = if (containsAny(cmd, "कम", "down", "घटा")) -60 else 60
+        val next = (current + delta).coerceIn(10, 255)
+        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
+            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+        Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, next)
+        speak(if (delta > 0) "रोशनी बढ़ा दी" else "रोशनी कम कर दी")
+    }
+
+    private fun openSettings(action: String, message: String) {
+        try {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            speak(message)
+        } catch (e: Exception) { speak("Settings खुल नहीं पाई") }
+    }
+
+    private fun searchWeb(query: String, youtube: Boolean) {
+        if (query.isBlank()) { speak("क्या search करूँ, बोलो"); return }
+        speak("$query search कर रहा हूँ")
+        try {
+            val uri = if (youtube)
+                Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query))
+            else
+                Uri.parse("https://www.google.com/search?q=" + Uri.encode(query))
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            try {
+                context.startActivity(Intent(Intent.ACTION_WEB_SEARCH)
+                    .putExtra(SearchManager.QUERY, query).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e2: Exception) { speak("Search खुल नहीं पाया") }
+        }
+    }
+
+    private var pendingSms: Pair<String, String>? = null
+
+    private fun sendSms(cmd: String) {
+        // Confirmation flow: "हाँ भेजो" confirms a pending SMS.
+        if (containsAny(cmd, "हाँ भेज", "हां भेज", "yes send") && pendingSms != null) {
+            val (number, message) = pendingSms!!; pendingSms = null
+            doSendSms(number, message); return
+        }
+        // Expected: "<name> को sms भेजो <message>" — best-effort parsing.
+        val cleaned = extractName(cmd, listOf("sms भेजो", "sms", "message भेजो", "मैसेज भेजो", "संदेश भेजो"))
+        val parts = cleaned.split(" को ", limit = 2)
+        if (parts.size < 2 || parts[1].isBlank()) {
+            speak("ऐसे बोलो: मम्मी को SMS भेजो, मैं घर आ रहा हूँ"); return
+        }
+        val name = parts[0].trim(); val message = parts[1].trim()
+        val number = findContactNumber(name)
+        if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
+        pendingSms = number to message
+        speak("$name को ये message भेजूँ? $message । भेजने के लिए बोलो, Hey दोस्त हाँ भेजो")
+    }
+
+    private fun doSendSms(number: String, message: String) {
+        if (context.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            speak("पहले SMS की permission दो"); return
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val sms = if (android.os.Build.VERSION.SDK_INT >= 31)
+                context.getSystemService(SmsManager::class.java)
+            else SmsManager.getDefault()
+            sms.sendTextMessage(number, null, message, null, null)
+            speak("Message भेज दिया")
+        } catch (e: Exception) { speak("Message भेज नहीं पाया") }
+    }
+
+    private fun findContactNumber(name: String): String? {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            null, null, null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val display = cursor.getString(0) ?: continue
+                if (display.lowercase(Locale.ROOT).contains(name)) return cursor.getString(1)
+            }
+        }
+        return null
+    }
+}
