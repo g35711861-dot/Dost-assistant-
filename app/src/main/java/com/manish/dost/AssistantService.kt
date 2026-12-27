@@ -272,7 +272,29 @@ class AssistantService : Service(), RecognitionListener {
             "stop listening", "so jao").any { t.contains(it) }
     }
 
-    private fun executeCommand(command: String, heardFull: String) {
+
+    /** "हे दोस्त" is only a code word: strip it completely from the start
+     *  so it never leaks into the command or a contact name. */
+    private fun stripWake(command: String): String {
+        var cmd = command.trim()
+        val re = Regex(
+            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*",
+            RegexOption.IGNORE_CASE)
+        while (true) {
+            val next = re.replaceFirst(cmd, "").trim()
+            if (next == cmd || next.isBlank()) break
+            cmd = next
+        }
+        return cmd
+    }
+
+    private fun executeCommand(rawCommand: String, heardFull: String) {
+        val command = stripWake(rawCommand)
+        if (command.isBlank()) {
+            conversationMode = true
+            processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            return
+        }
         if (isStopListening(command)) {
             conversationMode = false
             conversationUntil = 0

@@ -242,7 +242,16 @@ class CommandProcessor(private val context: Context) {
         awaitingReply = false // this sentence consumes any pending question
         val text = raw.lowercase(Locale.ROOT).trim()
         var cmd = text
-        for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त", "दोस्तो", "दोस्त", "dosto", "dost"))
+        // Code word only: strip हे/hey + दोस्त variants from the start,
+        // repeatedly, so दोस्त never enters the command/contact name.
+        val wakeRe = Regex(
+            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*")
+        while (true) {
+            val next = wakeRe.replaceFirst(cmd, "").trim()
+            if (next == cmd || next.isBlank()) break
+            cmd = next
+        }
+        for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त"))
             cmd = cmd.replace(w, " ")
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
         cmd = normalizeLocal(cmd)
