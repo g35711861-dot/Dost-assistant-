@@ -21,6 +21,9 @@ import android.media.AudioManager
 import android.os.Bundle
 import android.os.BatteryManager
 import android.provider.AlarmClock
+import android.app.AlarmManager
+import android.app.PendingIntent
+import java.util.Calendar
 import android.provider.Settings
 import android.telephony.SmsManager
 import java.util.Locale
@@ -49,6 +52,8 @@ class CommandProcessor(private val context: Context) {
         private set
     /** True when दोस्त asked a question and Manish's next sentence is the answer. */
     @Volatile var awaitingReply = false
+    /** "alarm"/"timer"/"reminder" when दोस्त asked कितने बजे/कितने मिनट. */
+    @Volatile private var pendingTimeKind: String? = null
     /** True while an online Q&A lookup is running (one task at a time). */
     @Volatile var isAnswering = false
         private set
@@ -259,6 +264,23 @@ class CommandProcessor(private val context: Context) {
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
         }
+        // v4.0: command MEANINGS first. Help/alarm/search/play are commands
+        // even when they contain क्या/कितने ("आप क्या क्या कर सकते हैं" must
+        // list abilities, never "समझ नहीं आया").
+        pendingTimeKind?.let { kind ->
+            pendingTimeKind = null
+            val rebuilt = when (kind) {
+                "timer" -> if (parseDurationSeconds(cmd) != null) "$cmd timer"
+                           else "$cmd मिनट timer"
+                "reminder" -> "$cmd बाद reminder"
+                else -> if (containsAny(cmd, "बजे", "सुबह", "शाम", "रात"))
+                            "$cmd alarm" else "$cmd बजे alarm"
+            }
+            handleAlarmTimer(rebuilt); return true
+        }
+        if (isHelpIntent(cmd)) { help(); return true }
+        if (isAlarmTimerIntent(cmd)) { handleAlarmTimer(cmd); return true }
+        if (handleSearchPlay(cmd)) return true
         // v3.9 HARD RULE (Manish phone test): a question is NEVER a call.
         // "भारत का प्रधानमंत्री कौन है" was turning into "Bahadur Yadav को
         // call करूँ?" because कौन misheard as कॉल/काल triggered fuzzy call
@@ -322,7 +344,7 @@ class CommandProcessor(private val context: Context) {
                 callContact(extractCallName(cmd), raw.trim()); true
             }
             containsAny(cmd, "खोलो", "open", "kholo", "चालू करो", "khol", "start karo", "launch") -> {
-                val name = extractName(cmd, listOf("खोलो", "open", "kholo", "khol", "चालू करो", "start karo", "launch", "app", "ऐप", "करो", "karo", "please"))
+                val name = extractObject(cmd)
                 openApp(name); true
             }
                         containsAny(cmd, "कैसे हो", "क्या हाल", "kaise ho", "kya haal", "how are you") -> {
@@ -340,7 +362,7 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "शुभ रात्रि", "good night", "सो जाओ") -> {
                 speak("शुभ रात्रि @NAME@, आराम से सोओ। मैं जागकर सुनती रहूँगी, काम हो तो Hey दोस्त बोल देना"); true
             }
-            containsAny(cmd, "help", "मदद", "क्या कर सकते", "क्या-क्या") -> { help(); true }
+            isHelpIntent(cmd) -> { help(); true }
             containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
                 speak("मैं आपकी दोस्त हूँ @NAME@, आपकी अपनी personal assistant"); true
             }
@@ -371,9 +393,8 @@ class CommandProcessor(private val context: Context) {
                 val now = java.text.SimpleDateFormat("h:mm a", Locale("hi", "IN")).format(java.util.Date())
                 speak("अभी $now बजे हैं"); true
             }
-            containsAny(cmd, "alarm", "अलार्म", "alaram") -> { setAlarm(cmd); true }
-            containsAny(cmd, "timer", "टाइमर", "reminder", "रिमाइंडर", "याद दिला") -> { setTimer(cmd); true }
-            containsAny(cmd, "volume", "आवाज़", "आवाज", "sound") -> { volume(cmd); true }
+            isAlarmTimerIntent(cmd) -> { handleAlarmTimer(cmd); true }
+                        containsAny(cmd, "volume", "आवाज़", "आवाज", "sound") -> { volume(cmd); true }
             containsAny(cmd, "brightness", "रोशनी", "चमक") -> { brightness(cmd); true }
             containsAny(cmd, "camera", "कैमरा", "photo खींच", "फोटो") -> {
                 try {
@@ -424,8 +445,7 @@ class CommandProcessor(private val context: Context) {
                     "$q का अनुवाद खोल रहा हूँ"); true
             }
             containsAny(cmd, "youtube", "यूट्यूब", "you tube") -> {
-                val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
-                    "यूट्यूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो", "खोलो", "play करो", "play", "प्ले करो", "प्ले", "पे", "पर", "में"))
+                val q = extractObject(cmd)
                 if (q.isBlank()) openUrl("https://www.youtube.com", "YouTube खोल रहा हूँ")
                 else searchWeb(q, youtube = true); true
             }
@@ -440,11 +460,11 @@ class CommandProcessor(private val context: Context) {
                 openUrl(site.first, site.second); true
             }
             containsAny(cmd, "youtube पर", "youtube में") && containsAny(cmd, "search", "ढूंढ", "ढूँढ", "देख") -> {
-                val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "search करो", "search", "ढूंढो", "ढूँढो", "देखो"))
+                val q = extractObject(cmd)
                 searchWeb(q, youtube = true); true
             }
             containsAny(cmd, "search", "google पर", "ढूंढ", "ढूँढ", "dhundo", "google par", "google karo") -> {
-                val q = extractName(cmd, listOf("search करो", "search", "google पर", "google", "ढूंढो", "ढूँढो"))
+                val q = extractObject(cmd)
                 searchWeb(q, youtube = false); true
             }
             else -> { answerQuestion(cmd); true }
@@ -546,9 +566,7 @@ class CommandProcessor(private val context: Context) {
             openApp("whatsapp"); return true
         }
         if (fuzzyHas(cmd, "youtube", "यूट्यूब", "यूटूब", "यूटयुब")) {
-            val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
-                "यूट्यूब", "यूटूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो",
-                "खोलो", "play करो", "play", "प्ले करो", "प्ले", "गाना", "पे", "पर", "में", "करो"))
+            val q = extractObject(cmd)
             if (q.isBlank()) openUrl("https://www.youtube.com", "@NAME@, YouTube खोल रही हूँ")
             else searchWeb(q, youtube = true)
             return true
@@ -805,9 +823,74 @@ class CommandProcessor(private val context: Context) {
     private fun containsAny(text: String, vararg words: String) = words.any { text.contains(it) }
 
     private fun extractName(cmd: String, remove: List<String>): String {
-        var name = cmd
-        for (w in remove) name = name.replace(w, " ")
+        // Token/phrase aware: removing "पर" must not eat letters inside a
+        // name/query word. Longest phrases first.
+        var name = " " + cmd.replace(Regex("[,।!?]"), " ") + " "
+        for (w in remove.sortedByDescending { it.length })
+            name = name.replace(" $w ", " ")
         return name.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * v4.0 command-meaning rule: a command = verb + OBJECT. Search/play/
+     * open must act on the object only, never type the whole sentence.
+     * "YouTube open करके Bhojpuri song search करो" -> object "bhojpuri song".
+     * Strips app names, verbs and fillers; keeps the thing named.
+     */
+    private fun extractObject(cmd: String, extraRemove: List<String> = emptyList()): String {
+        val strip = listOf(
+            "youtube open करके", "youtube खोलकर", "youtube open", "open करके",
+            "खोल करके", "खोलकर", "search करो", "search कर", "search",
+            "खोजो", "खोज", "ढूंढो", "ढूँढो", "ढूंढ", "dhundo", "dhoondho",
+            "play करो", "play कर", "play", "प्ले करो", "प्ले",
+            "youtube", "यूट्यूब", "you tube", "google", "गूगल",
+            "open", "खोलो", "खोल", "kholo", "khol", "launch", "start",
+            "चालू करो", "चालू", "चलाओ", "चलाव", "बजाओ", "बजाव",
+            "सुनाओ", "सुनाव", "दिखाओ", "देखो", "करके", "karke",
+            "कर दो", "करो", "karo", "कर", "kar", "please", "प्लीज",
+            "ज़रा", "जरा", "zara", "मुझे", "mujhe", "मेरे लिए",
+            "app", "ऐप", "application", "पर", "पे", "में", "par", "pe",
+            "in", "on", "the", "a", "an", "to", "को", "ko")
+        return extractName(cmd, strip + extraRemove)
+    }
+
+    private fun isHelpIntent(cmd: String): Boolean = containsAny(cmd,
+        "क्या क्या कर सकते", "क्या-क्या कर सकते", "क्या कर सकते हो",
+        "क्या कर सकती हो", "क्या कर सकता है", "क्या क्या काम",
+        "क्या-क्या काम", "तुम क्या हो", "आप क्या हो", "तुम कौन हो",
+        "आप कौन हो", "help", "मदद करो", "मदद चाहिए", "क्या करोगे",
+        "क्या करोगी", "kya kya kar sakte", "kya kar sakte ho",
+        "what can you do", "tum kya ho")
+
+    /**
+     * Search/play meaning: "X search करो" searches X (not the sentence);
+     * "X play करो" plays X. YouTube named -> YouTube results directly.
+     * Returns true if handled.
+     */
+    private fun handleSearchPlay(cmd: String): Boolean {
+        val youtubeNamed = containsAny(cmd, "youtube", "यूट्यूब", "you tube")
+        val searchVerb = containsAny(cmd, "search", "खोजो", "खोज", "ढूंढो",
+            "ढूँढो", "ढूंढ", "dhundo", "dhoondho")
+        val playVerb = containsAny(cmd, "play", "प्ले", "चलाओ", "बजाओ")
+        val songWord = containsAny(cmd, "song", "गाना", "गाने", "music",
+            "म्यूजिक", "संगीत", "भजन", "bhajan")
+        if (youtubeNamed && (searchVerb || playVerb || songWord)) {
+            val q = extractObject(cmd)
+            if (q.isBlank()) openUrl("https://www.youtube.com", "YouTube खोल रही हूँ")
+            else searchWeb(q, youtube = true)
+            return true
+        }
+        if (searchVerb) {
+            val q = extractObject(cmd)
+            if (q.isBlank()) { speak("क्या search करूँ दोस्त, नाम बोलो"); return true }
+            // A song search belongs on YouTube, not a web page of links.
+            searchWeb(q, youtube = songWord)
+            return true
+        }
+        if (playVerb && songWord) {
+            playMusic(cmd); return true
+        }
+        return false
     }
 
     private fun navigate(action: String) {
@@ -1157,7 +1240,7 @@ class CommandProcessor(private val context: Context) {
 
     private fun playMusic(cmd: String) {
         // Try the system "play from search" intent first, then known music apps.
-        val query = extractName(cmd, listOf("music", "गाना", "म्यूजिक", "संगीत", "song", "चलाओ", "बजाओ", "play"))
+        val query = extractObject(cmd).let { if (it == "song" || it == "गाना") "" else it }
         try {
             val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                 putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
@@ -1165,7 +1248,7 @@ class CommandProcessor(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-            speak("Music चला रहा हूँ")
+            speak(if (query.isBlank()) "Music चला रही हूँ" else "$query चला रही हूँ")
             return
         } catch (e: Exception) { /* fall through */ }
         for (pkg in listOf("com.spotify.music", "com.google.android.apps.youtube.music", "com.jio.media.jiobeats")) {
@@ -1180,11 +1263,12 @@ class CommandProcessor(private val context: Context) {
     }
 
     private fun help() = speak(
-        "मैं ये कर सकता हूँ: flashlight on-off, phone lock, किसी को phone लगाना, app खोलना, " +
-        "music चलाना, alarm और timer लगाना, समय और तारीख बताना, battery बताना, " +
-        "volume और brightness बदलना, camera खोलना, Google और YouTube पर search, " +
-        "SMS भेजना, notification पढ़ना, मौसम और खबरें खोलना, map पर रास्ता, translate, " +
-        "YouTube और website खोलना और चुटकुला सुनाना। बस बोलिए")
+        "दोस्त, मैं बहुत कुछ कर सकती हूँ! Flashlight चालू-बंद, phone lock, " +
+        "किसी को call लगाना, WhatsApp-YouTube जैसे app खोलना, गाना search करके चलाना, " +
+        "alarm, timer और reminder लगाना, समय-तारीख और battery बताना, " +
+        "volume-रौशनी बदलना, camera खोलना, SMS भेजना, notification पढ़ना, " +
+        "मौसम, गिरिडीह-झारखंड-देश-दुनिया की खबरें और कोई भी सवाल पूछो तो जवाब देना। " +
+        "बस हे दोस्त बोलकर काम बोलो!")
 
     private fun joke() {
         val jokes = listOf(
@@ -1205,48 +1289,249 @@ class CommandProcessor(private val context: Context) {
         else speak("Battery $pct percent है" + if (charging) " और charge हो रही है" else "")
     }
 
-    private fun parseNumbers(cmd: String): List<Int> {
-        val hindiDigits = mapOf('०' to '0','१' to '1','२' to '2','३' to '3','४' to '4',
-            '५' to '5','६' to '6','७' to '7','८' to '8','९' to '9')
-        val normalized = cmd.map { hindiDigits[it] ?: it }.joinToString("")
-        return Regex("\\d+").findAll(normalized).map { it.value.toInt() }.toList()
+    // ---------------- Alarm / timer / reminder (v4.0) ----------------
+    // Manish: "पांच मिनट का alarm set करो" opened the clock at 5 and said
+    // set it yourself. Meanings: "X मिनट का" = timer for X minutes;
+    // "सुबह 5 बजे का" = clock alarm at 5. Both set DIRECTLY (SKIP_UI),
+    // never open the clock and leave the work to him. If the clock app
+    // intent fails, our own AlarmManager alarm rings instead.
+
+    private fun isAlarmTimerIntent(cmd: String): Boolean = containsAny(cmd,
+        "alarm", "अलार्म", "alaram", "timer", "टाइमर", "reminder",
+        "रिमाइंडर", "याद दिला", "याद दिलाना", "जगा देना", "जगाना")
+
+    /** Hindi/English/Hinglish number words + digits -> value, or null. */
+    private fun numberWord(token: String): Int? {
+        val t = token.trim()
+        t.toIntOrNull()?.let { return it }
+        val hindiDigits = mapOf('०' to '0', '१' to '1', '२' to '2', '३' to '3',
+            '४' to '4', '५' to '5', '६' to '6', '७' to '7', '८' to '8', '९' to '9')
+        t.map { hindiDigits[it] ?: it }.joinToString("").toIntOrNull()?.let { return it }
+        return mapOf(
+            "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पांच" to 5,
+            "पाँच" to 5, "छह" to 6, "छः" to 6, "छे" to 6, "सात" to 7,
+            "आठ" to 8, "नौ" to 9, "दस" to 10, "ग्यारह" to 11, "बारह" to 12,
+            "तेरह" to 13, "चौदह" to 14, "पंद्रह" to 15, "पन्द्रह" to 15,
+            "सोलह" to 16, "सत्रह" to 17, "अठारह" to 18, "उन्नीस" to 19,
+            "बीस" to 20, "इक्कीस" to 21, "बाईस" to 22, "तेईस" to 23,
+            "चौबीस" to 24, "पच्चीस" to 25, "छब्बीस" to 26, "सत्ताईस" to 27,
+            "अट्ठाईस" to 28, "उनतीस" to 29, "तीस" to 30, "चालीस" to 40,
+            "पचास" to 50, "साठ" to 60,
+            "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+            "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
+            "eleven" to 11, "twelve" to 12, "fifteen" to 15, "twenty" to 20,
+            "thirty" to 30, "forty" to 40, "fifty" to 50, "sixty" to 60,
+            "ek" to 1, "do" to 2, "teen" to 3, "char" to 4, "paanch" to 5,
+            "panch" to 5, "chhah" to 6, "saat" to 7, "aath" to 8,
+            "nau" to 9, "das" to 10, "gyarah" to 11, "barah" to 12,
+            "pandrah" to 15, "bees" to 20, "pachis" to 25, "tees" to 30)[t]
     }
 
-    private fun setAlarm(cmd: String) {
-        val nums = parseNumbers(cmd)
-        if (nums.isEmpty()) { speak("कितने बजे का alarm लगाऊँ दोस्त?"); return }
-        var hour = nums[0]; val minute = if (nums.size > 1) nums[1] else 0
-        if (containsAny(cmd, "शाम", "रात", "दोपहर", "pm") && hour < 12) hour += 12
-        if (containsAny(cmd, "सुबह", "am") && hour == 12) hour = 0
-        try {
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, hour % 24)
-                putExtra(AlarmClock.EXTRA_MINUTES, minute % 60)
-                putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त alarm")
-                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            speak("${hour % 24} बजकर ${minute % 60} मिनट का alarm लगा रहा हूँ")
-        } catch (e: Exception) { speak("Alarm लग नहीं पाया") }
+    /** All numbers in order, digits or words ("पांच", "5", "५"). */
+    private fun parseNumbers(cmd: String): List<Int> =
+        cmd.replace(Regex("[,।!?]"), " ").split(" ")
+            .mapNotNull { numberWord(it) }
+
+    /** Number right before a unit word: "पांच मिनट" -> 5, "2 घंटे" -> 2. */
+    private fun numberBefore(cmd: String, vararg units: String): Int? {
+        val tokens = cmd.replace(Regex("[,।!?]"), " ").split(" ")
+            .filter { it.isNotBlank() }
+        for (i in tokens.indices) {
+            if (tokens[i] in units && i > 0) numberWord(tokens[i - 1])?.let { return it }
+        }
+        return null
     }
 
-    private fun setTimer(cmd: String) {
-        val nums = parseNumbers(cmd)
-        if (nums.isEmpty()) { speak("कितने मिनट का timer लगाऊँ, बोलो"); return }
-        var seconds = nums[0] * 60
-        if (containsAny(cmd, "second", "सेकंड")) seconds = nums[0]
-        if (containsAny(cmd, "घंटा", "hour")) seconds = nums[0] * 3600
-        try {
-            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, seconds)
-                putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त timer")
-                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /** Duration in seconds from "X घंटे Y मिनट Z सेकंड" / "आधा घंटा". */
+    private fun parseDurationSeconds(cmd: String): Int? {
+        if (containsAny(cmd, "आधा घंटा", "आधे घंटे", "half hour")) return 1800
+        if (containsAny(cmd, "डेढ़ घंटा", "डेढ़ घंटे")) return 5400
+        val h = numberBefore(cmd, "घंटा", "घंटे", "घण्टा", "hour", "hours", "ghanta", "ghante")
+        val m = numberBefore(cmd, "मिनट", "minute", "minutes", "min", "mint")
+        val sec = numberBefore(cmd, "सेकंड", "सेकण्ड", "second", "seconds", "sec")
+        if (h == null && m == null && sec == null) return null
+        val total = (h ?: 0) * 3600 + (m ?: 0) * 60 + (sec ?: 0)
+        return if (total > 0) total else null
+    }
+
+    private fun durationLabel(seconds: Int): String = when {
+        seconds % 3600 == 0 -> "${seconds / 3600} घंटे"
+        seconds >= 3600 -> "${seconds / 3600} घंटे ${(seconds % 3600) / 60} मिनट"
+        seconds % 60 == 0 -> "${seconds / 60} मिनट"
+        seconds >= 60 -> "${seconds / 60} मिनट ${seconds % 60} सेकंड"
+        else -> "$seconds सेकंड"
+    }
+
+    private fun handleAlarmTimer(cmd: String) {
+        val isReminder = containsAny(cmd, "reminder", "रिमाइंडर", "याद दिला")
+        val duration = parseDurationSeconds(cmd)
+        // "X मिनट का alarm/timer", "X मिनट बाद याद दिला" = timer/reminder.
+        // A duration always wins over the word "alarm".
+        if (duration != null && !containsAny(cmd, "बजे")) {
+            if (isReminder) setReminder(cmd, duration)
+            else setTimerSeconds(duration)
+            return
+        }
+        // "सुबह 5 बजे", "शाम साढ़े सात बजे" = clock alarm / timed reminder.
+        val clock = parseClockTime(cmd)
+        if (clock != null) {
+            if (isReminder) setReminderAt(cmd, clock.first, clock.second)
+            else setClockAlarm(clock.first, clock.second)
+            return
+        }
+        if (containsAny(cmd, "timer", "टाइमर")) {
+            speak("कितने मिनट का timer लगाऊँ दोस्त?"); awaitingReply = true; pendingTimeKind = "timer"; return
+        }
+        if (isReminder) {
+            speak("कितनी देर बाद याद दिलाऊँ दोस्त?"); awaitingReply = true; pendingTimeKind = "reminder"; return
+        }
+        speak("कितने बजे का alarm लगाऊँ दोस्त?"); awaitingReply = true; pendingTimeKind = "alarm"
+    }
+
+    /** (hour24, minute) from "5 बजे", "5:30", "साढ़े पांच", "सवा सात",
+     *  "पौने छह", सुबह/दोपहर/शाम/रात. Null if no clock time named. */
+    private fun parseClockTime(cmd: String): Pair<Int, Int>? {
+        var hour: Int? = null
+        var minute = 0
+        Regex("(\d{1,2})\s*[:.]\s*(\d{2})").find(cmd)?.let {
+            hour = it.groupValues[1].toInt(); minute = it.groupValues[2].toInt()
+        }
+        if (hour == null) {
+            val tokens = cmd.replace(Regex("[,।!?]"), " ").split(" ")
+                .filter { it.isNotBlank() }
+            for (i in tokens.indices) {
+                val n = numberWord(tokens[i]) ?: continue
+                val next = tokens.getOrNull(i + 1)
+                val prev = tokens.getOrNull(i - 1)
+                when {
+                    next == "बजे" || next == "baje" -> { hour = n }
+                    prev == "साढ़े" || prev == "साढे" -> { hour = n; minute = 30 }
+                    prev == "सवा" -> { hour = n; minute = 15 }
+                    prev == "पौने" -> { hour = n - 1; minute = 45 }
+                }
+                if (hour != null) {
+                    // "5 बजकर 30 मिनट" / "5 बजे 30 मिनट"
+                    val after = tokens.drop(i + 1)
+                    val mi = after.indexOfFirst { it == "मिनट" || it == "minute" }
+                    if (mi > 0) numberWord(after[mi - 1])?.let { minute = it }
+                    break
+                }
             }
-            context.startActivity(intent)
-            speak("Timer लगा रहा हूँ")
-        } catch (e: Exception) { speak("Timer लग नहीं पाया") }
+        }
+        var h = hour ?: return null
+        if (h !in 0..24) return null
+        when {
+            containsAny(cmd, "शाम", "रात", "दोपहर", "pm", "shaam", "raat") ->
+                if (h < 12) h += 12
+            containsAny(cmd, "सुबह", "subah", "am") -> if (h == 12) h = 0
+        }
+        return (h % 24) to (minute % 60)
+    }
+
+    private fun setTimerSeconds(seconds: Int) {
+        val label = durationLabel(seconds)
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त timer")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val ok = try {
+            if (intent.resolveActivity(context.packageManager) == null) false
+            else { context.startActivity(intent); true }
+        } catch (e: Exception) { false }
+        if (ok) speak("हो गया दोस्त, $label का timer लगा दिया")
+        else if (scheduleOwnAlarm(seconds * 1000L, "$label का timer पूरा हो गया दोस्त"))
+            speak("हो गया दोस्त, $label का timer लगा दिया")
+        else speak("Timer लग नहीं पाया दोस्त")
+    }
+
+    private fun setClockAlarm(hour: Int, minute: Int) {
+        val label = clockLabel(hour, minute)
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_MESSAGE, "दोस्त alarm")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val ok = try {
+            if (intent.resolveActivity(context.packageManager) == null) false
+            else { context.startActivity(intent); true }
+        } catch (e: Exception) { false }
+        if (ok) { speak("हो गया दोस्त, $label का alarm लगा दिया"); return }
+        // Clock app refused: our own exact alarm at that time instead.
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= System.currentTimeMillis())
+                add(Calendar.DAY_OF_YEAR, 1)
+        }
+        if (scheduleOwnAlarmAt(cal.timeInMillis, "$label का alarm बज रहा है दोस्त"))
+            speak("हो गया दोस्त, $label का alarm लगा दिया")
+        else speak("Alarm लग नहीं पाया दोस्त")
+    }
+
+    private fun clockLabel(hour: Int, minute: Int): String {
+        val period = when (hour) {
+            in 4..11 -> "सुबह"; in 12..16 -> "दोपहर"
+            in 17..20 -> "शाम"; else -> "रात"
+        }
+        val h12 = if (hour % 12 == 0) 12 else hour % 12
+        return if (minute == 0) "$period $h12 बजे"
+               else "$period $h12 बजकर $minute मिनट"
+    }
+
+    /** Reminder text = object of the command, verbs/time stripped. */
+    private fun reminderText(cmd: String): String {
+        val cleaned = extractObject(cmd, listOf(
+            "reminder", "रिमाइंडर", "याद दिला", "याद दिलाना", "याद", "दिला",
+            "मिनट", "minute", "minutes", "घंटा", "घंटे", "hour", "सेकंड",
+            "बाद", "बजे", "alarm", "अलार्म", "timer", "टाइमर", "लगाओ",
+            "लगा", "set", "सेट", "कि", "की", "का", "के"))
+        val noNums = cleaned.split(" ")
+            .filter { numberWord(it) == null }.joinToString(" ").trim()
+        return if (noNums.isBlank()) "याद दिला रही हूँ दोस्त" else noNums
+    }
+
+    private fun setReminder(cmd: String, seconds: Int) {
+        val text = reminderText(cmd)
+        if (scheduleOwnAlarm(seconds * 1000L, text))
+            speak("ठीक है दोस्त, ${durationLabel(seconds)} बाद याद दिला दूँगी")
+        else speak("Reminder लग नहीं पाया दोस्त")
+    }
+
+    private fun setReminderAt(cmd: String, hour: Int, minute: Int) {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= System.currentTimeMillis())
+                add(Calendar.DAY_OF_YEAR, 1)
+        }
+        if (scheduleOwnAlarmAt(cal.timeInMillis, reminderText(cmd)))
+            speak("ठीक है दोस्त, ${clockLabel(hour, minute)} याद दिला दूँगी")
+        else speak("Reminder लग नहीं पाया दोस्त")
+    }
+
+    /** Own exact alarm (setAlarmClock: no exact-alarm permission needed,
+     *  rings even if the clock app ignored us). Receiver rings + notifies. */
+    private fun scheduleOwnAlarm(delayMs: Long, message: String): Boolean =
+        scheduleOwnAlarmAt(System.currentTimeMillis() + delayMs, message)
+
+    private fun scheduleOwnAlarmAt(triggerAt: Long, message: String): Boolean {
+        return try {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val fire = Intent(context, DostAlarmReceiver::class.java)
+                .putExtra(DostAlarmReceiver.EXTRA_MESSAGE, message)
+            val pi = PendingIntent.getBroadcast(context,
+                (triggerAt % Int.MAX_VALUE).toInt(), fire,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val show = PendingIntent.getActivity(context, 0,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, show), pi)
+            true
+        } catch (e: Exception) { false }
     }
 
     private fun volume(cmd: String) {
@@ -1327,13 +1612,33 @@ class CommandProcessor(private val context: Context) {
             val (number, message) = pendingSms!!; pendingSms = null
             doSendSms(number, message); return
         }
-        // Expected: "<name> को sms भेजो <message>" — best-effort parsing.
-        val cleaned = extractName(cmd, listOf("sms भेजो", "sms", "message भेजो", "मैसेज भेजो", "संदेश भेजो"))
-        val parts = cleaned.split(" को ", limit = 2)
-        if (parts.size < 2 || parts[1].isBlank()) {
+        // Meaning: verb भेजो, object = message, person = name before को.
+        // "सतीश को message भेजो कि कल आऊंगा" / "सतीश को sms करो कल आऊंगा"
+        // "message भेजो सतीश को कल आऊंगा" — message must not contain the
+        // command words themselves.
+        var body = extractName(cmd, listOf("sms भेजो", "message भेजो",
+            "मैसेज भेजो", "संदेश भेजो", "sms करो", "message करो",
+            "sms", "message", "मैसेज", "संदेश", "भेजो", "भेज", "bhejo"))
+        val koIdx = body.indexOf(" को ")
+        if (koIdx < 0) {
             speak("समझ नहीं आया दोस्त, फिर से बोलो"); return
         }
-        val name = parts[0].trim(); val message = parts[1].trim()
+        val before = body.substring(0, koIdx).trim()
+        val after = body.substring(koIdx + 4).trim()
+            .removePrefix("कि ").trim()
+        // Name is normally before को; if words before को look like the
+        // message start, first token(s) after को are the name instead.
+        val name: String; val message: String
+        if (before.isNotBlank() && before.split(" ").size <= 3) {
+            name = before; message = after
+        } else {
+            val toks = after.split(" ")
+            if (toks.size < 2) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
+            name = toks.first(); message = toks.drop(1).joinToString(" ")
+        }
+        if (name.isBlank() || message.isBlank()) {
+            speak("समझ नहीं आया दोस्त, फिर से बोलो"); return
+        }
         val number = findContactNumber(name)
         if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
         pendingSms = number to message
