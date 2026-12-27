@@ -54,7 +54,14 @@ class AssistantService : Service(), RecognitionListener {
     private val resumeRunnable: Runnable = object : Runnable {
         override fun run() {
             if (destroyed || processor.isSpeaking) return
-            if (processor.isAnswering) { handler.postDelayed(this, 600); return }
+            if (processor.isAnswering) {
+                if (System.currentTimeMillis() - processor.answeringSince > 45000) {
+                    processor.forceResetAnswering()
+                    processor.speak("दोस्त, internet धीमा है, जवाब नहीं आ पाया, फिर पूछो")
+                    return
+                }
+                handler.postDelayed(this, 600); return
+            }
         try { speechService?.setPause(false) } catch (e: Exception) {}
         busyUntil = 0L
         val now = System.currentTimeMillis()
@@ -147,7 +154,7 @@ class AssistantService : Service(), RecognitionListener {
             speechService?.startListening(this)
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
             // speak() hard-pauses recognition before audio starts (v3.2).
-            processor.speak("हे बाबू, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
+            processor.speak("हे दोस्त, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
         } catch (e: Exception) {
             setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message}")
             processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
@@ -206,7 +213,7 @@ class AssistantService : Service(), RecognitionListener {
         busyUntil = Long.MAX_VALUE / 2
         val handled = try {
             processor.handle(command)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             processor.speak("ये काम नहीं हो पाया दोस्त")
             true
         }
@@ -216,9 +223,8 @@ class AssistantService : Service(), RecognitionListener {
             setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
         }
         if (!processor.isSpeaking && !processor.isAnswering) {
-            // Path that spoke nothing: don't stay busy/paused forever.
-            busyUntil = 0L
-            handler.post(resumeRunnable)
+            // Path that spoke nothing: ALWAYS say something, never silence.
+            processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
         }
     }
 
@@ -243,7 +249,7 @@ class AssistantService : Service(), RecognitionListener {
                 // is the command (awaiting window opens in resumeRunnable).
                 awaitingAfterSpeech = true
                 awaitingCommandUntil = 0
-                processor.speak("हे बाबू, क्या काम है आपको?")
+                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
             }
             now < awaitingCommandUntil -> {
                 awaitingCommandUntil = 0

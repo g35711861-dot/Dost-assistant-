@@ -52,6 +52,9 @@ class CommandProcessor(private val context: Context) {
     /** True while an online Q&A lookup is running (one task at a time). */
     @Volatile var isAnswering = false
         private set
+    @Volatile var answeringSince = 0L
+        private set
+    fun forceResetAnswering() { isAnswering = false; answeringSince = 0L }
     private var utteranceCounter = 0
     private val activeUtterances = mutableSetOf<String>()
     private val recentlySpoken = mutableListOf<Pair<Long, String>>()
@@ -83,7 +86,7 @@ class CommandProcessor(private val context: Context) {
                         !it.features.contains(android.speech.tts.TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
                     } ?: emptyList()
                     // Manish wants a sweet female, cheerful voice
-                    // ("मेरी गर्लफ्रेंड के जैसा", calls him बाबू).
+                    // ("मेरी गर्लफ्रेंड के जैसा", sweet female voice).
                     // Google Hindi voice ids: hia/hic/hie = female,
                     // hib/hid/hif = male.
                     fun femaleScore(name: String): Int {
@@ -180,9 +183,9 @@ class CommandProcessor(private val context: Context) {
     }
 
     fun speak(rawText: String) {
-        // Default address is बाबू (Manish's choice); a saved profile name
-        // replaces it everywhere.
-        val text = savedName()?.let { rawText.replace("बाबू", it) } ?: rawText
+        // Address: saved profile name, else दोस्त. NEVER @NAME@ (Manish
+        // removed it, 27 Dec 2026: "@NAME@ बोलना नहीं है, दोस्त सिर्फ").
+        val text = rawText.replace("@NAME@", savedName() ?: "दोस्त")
         val now = System.currentTimeMillis()
         synchronized(recentlySpoken) {
             recentlySpoken.add(now to text)
@@ -266,7 +269,7 @@ class CommandProcessor(private val context: Context) {
                 !containsAny(cmd, "youtube", "यूट्यूब") -> {
                 playMusic(cmd); true
             }
-            containsAny(cmd, "call", "कॉल", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ",
+            containsAny(cmd, "call", "कॉल", "काल", "कोल", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ",
                 "phone karo", "फोन करो", "dial", "डायल", "phone lagao", "call karo",
                 "call kar", "बात कराओ", "बात करा") -> {
                 callContact(extractCallName(cmd), raw.trim()); true
@@ -276,31 +279,32 @@ class CommandProcessor(private val context: Context) {
                 openApp(name); true
             }
                         containsAny(cmd, "कैसे हो", "क्या हाल", "kaise ho", "kya haal", "how are you") -> {
-                speak("मैं एकदम बढ़िया हूँ बाबू! आप बताओ, क्या हाल है, कोई काम है तो बोलो ना"); true
+                speak("मैं एकदम बढ़िया हूँ @NAME@! आप बताओ, क्या हाल है, कोई काम है तो बोलो ना"); true
             }
             containsAny(cmd, "धन्यवाद", "thank", "शुक्रिया", "shukriya") -> {
-                speak("अरे बाबू, इसमें धन्यवाद कैसा! आपका काम करना ही तो मेरा काम है"); true
+                speak("अरे @NAME@, इसमें धन्यवाद कैसा! आपका काम करना ही तो मेरा काम है"); true
             }
             containsAny(cmd, "bye", "अलविदा", "फिर मिलेंगे", "बाय") -> {
-                speak("ठीक है बाबू, फिर मिलेंगे! काम हो तो Hey दोस्त बोल देना, मैं यहीं हूँ"); true
+                speak("ठीक है @NAME@, फिर मिलेंगे! काम हो तो Hey दोस्त बोल देना, मैं यहीं हूँ"); true
             }
             containsAny(cmd, "शुभ प्रभात", "good morning", "सुप्रभात") -> {
-                speak("शुभ प्रभात बाबू! आपका दिन बहुत अच्छा जाए। बताओ, आज क्या काम है"); true
+                speak("शुभ प्रभात @NAME@! आपका दिन बहुत अच्छा जाए। बताओ, आज क्या काम है"); true
             }
             containsAny(cmd, "शुभ रात्रि", "good night", "सो जाओ") -> {
-                speak("शुभ रात्रि बाबू, आराम से सोओ। मैं जागकर सुनती रहूँगी, काम हो तो Hey दोस्त बोल देना"); true
+                speak("शुभ रात्रि @NAME@, आराम से सोओ। मैं जागकर सुनती रहूँगी, काम हो तो Hey दोस्त बोल देना"); true
             }
             containsAny(cmd, "help", "मदद", "क्या कर सकते", "क्या-क्या") -> { help(); true }
             containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
-                speak("मैं आपकी दोस्त हूँ बाबू, आपकी अपनी personal assistant"); true
+                speak("मैं आपकी दोस्त हूँ @NAME@, आपकी अपनी personal assistant"); true
             }
-            containsAny(cmd, "मेरा नाम", "मुझे", "नाम बदल", "नाम रख") &&
-                containsAny(cmd, "है", "बोलो", "बुलाओ", "रखो", "बदलो", "कर दो") -> {
+            (containsAny(cmd, "मेरा नाम") && containsAny(cmd, "है", "रखो", "बदलो")) ||
+            (containsAny(cmd, "मुझे") && containsAny(cmd, "बोलो", "बुलाओ")) ||
+            containsAny(cmd, "नाम बदलो", "नाम बदलकर", "नाम रखो") -> {
                 val newName = extractName(cmd, listOf("मेरा नाम", "मुझे", "नाम बदलकर",
                     "नाम बदलो", "नाम रखो", "है", "बोलो", "बुलाओ", "रखो", "बदलो",
                     "कर दो", "करो", "अब से", "से"))
                 if (newName.isBlank() || newName.length > 30) {
-                    speak("बाबू, नाम फिर से बोलो")
+                    speak("@NAME@, नाम फिर से बोलो")
                 } else {
                     saveName(newName)
                     speak("ठीक है $newName, अब मैं आपको $newName ही बोलूँगी!")
@@ -308,7 +312,7 @@ class CommandProcessor(private val context: Context) {
                 true
             }
             containsAny(cmd, "मेरा नाम") -> {
-                speak("आपका नाम ${savedName() ?: "बाबू"} है"); true
+                speak(savedName()?.let { "आपका नाम $it है" } ?: "नाम अभी save नहीं है दोस्त"); true
             }
             containsAny(cmd, "joke", "चुटकुला", "हँसाओ", "हंसाओ") -> { joke(); true }
             containsAny(cmd, "battery", "बैटरी", "चार्ज कितना", "charge kitna", "battery kitni") -> { battery(); true }
@@ -354,7 +358,7 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज", "khabar", "samachar") -> {
                 if (containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड न्यूज़ channel", "अपना झारखंड न्यूज़ चैनल"))
                     openUrl("https://www.youtube.com/@ApnaJharkhandNewsOfficial",
-                        "बाबू, आपका अपना झारखंड न्यूज़ channel खोल रही हूँ")
+                        "@NAME@, आपका अपना झारखंड न्यूज़ channel खोल रही हूँ")
                 else speakNews(cmd)
                 true
             }
@@ -402,9 +406,12 @@ class CommandProcessor(private val context: Context) {
 
     /** True if any token in cmd is within edit-distance 1 of a keyword. */
     private fun fuzzyHas(cmd: String, vararg keywords: String): Boolean {
-        val tokens = cmd.split(" ").filter { it.length >= 3 }
+        val tokens = cmd.split(" ").filter { it.isNotBlank() }
         return tokens.any { t -> keywords.any { k ->
-            t == k || t.contains(k) || (k.length >= 4 && levenshtein(t, k) <= 1) } }
+            t == k || (k.length >= 3 && t.contains(k)) ||
+            (t.length >= 3 && k.contains(t)) ||
+            (k.length >= 3 && levenshtein(t, k) <= 1) ||
+            (k.length >= 6 && levenshtein(t, k) <= 2) } }
     }
 
     /**
@@ -413,19 +420,26 @@ class CommandProcessor(private val context: Context) {
      * Returns true if handled, null to fall through to exact matching.
      */
     private fun fuzzyIntent(cmd: String): Boolean? {
-        val callWord = fuzzyHas(cmd, "call", "कॉल", "कोल", "डायल", "dial") ||
-            (fuzzyHas(cmd, "phone", "फोन", "फ़ोन") && fuzzyHas(cmd, "करो", "karo", "लगाओ", "lagao", "कर"))
+        // Vosk often hears कॉल as काल/कोल/कौल, फोन as फॉन. "सतीश के पास
+        // कॉल" (even misheard) MUST place the call (Manish, 27 Dec 2026).
+        val callWord = fuzzyHas(cmd, "call", "कॉल", "काल", "कोल", "कौल", "डायल", "dial") ||
+            (fuzzyHas(cmd, "phone", "फोन", "फ़ोन", "फॉन", "mobile", "मोबाइल") &&
+                fuzzyHas(cmd, "करो", "karo", "लगाओ", "lagao", "कर", "लगा", "पास")) ||
+            (containsAny(cmd, "के पास", "ke paas") && fuzzyHas(cmd, "बात", "लगा", "कर")) ||
+            (fuzzyHas(cmd, "बात") && fuzzyHas(cmd, "कराओ", "करा", "करो"))
         if (callWord) {
             val name = extractCallName(cmd)
-            if (name.isNotBlank() && name.split(" ").any { it.length >= 3 }) {
+            if (name.isNotBlank() && name.split(" ").any { it.length >= 2 }) {
                 callContact(name, cmd); return true
             }
+            // Name extraction failed: spot a contact name inside the words.
+            spotContactName(cmd)?.let { callContact(it, cmd); return true }
         }
         if (fuzzyHas(cmd, "youtube", "यूट्यूब", "यूटूब", "यूटयुब")) {
             val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
                 "यूट्यूब", "यूटूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो",
                 "खोलो", "play करो", "play", "प्ले करो", "प्ले", "गाना", "पे", "पर", "में", "करो"))
-            if (q.isBlank()) openUrl("https://www.youtube.com", "बाबू, YouTube खोल रही हूँ")
+            if (q.isBlank()) openUrl("https://www.youtube.com", "@NAME@, YouTube खोल रही हूँ")
             else searchWeb(q, youtube = true)
             return true
         }
@@ -456,15 +470,37 @@ class CommandProcessor(private val context: Context) {
                 if (topic.isBlank()) "" to "आज" else topic to topic
             }
         }
-        isAnswering = true
-        speak("हाँ बाबू, एक मिनट, $label की खबरें लाती हूँ!")
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        speak("हाँ @NAME@, एक मिनट, $label की खबरें लाती हूँ!")
         Thread {
-            val headlines = try { fetchHeadlines(query) } catch (e: Exception) { emptyList() }
-            isAnswering = false
-            if (headlines.isEmpty()) speak("बाबू, अभी खबरें नहीं मिल पाईं")
-            else speak("बाबू, $label की बड़ी खबरें सुनो: " +
+            var headlines: List<String> = emptyList()
+            try {
+                // Multiple sources + retry: answer MUST come (Manish).
+                headlines = fetchHeadlines(query)
+                if (headlines.isEmpty()) headlines = fetchHeadlines(query) // retry
+                if (headlines.isEmpty() && query.isNotBlank())
+                    headlines = fetchHeadlines("") // fallback: top India news
+                if (headlines.isEmpty()) headlines = bbcHeadlines()
+            } catch (t: Throwable) { headlines = emptyList() }
+            finally { isAnswering = false; answeringSince = 0L }
+            // ALWAYS speak something — never silence.
+            if (headlines.isEmpty())
+                speak(if (hasInternet()) "दोस्त, अभी खबरें नहीं मिल पाईं, थोड़ी देर में फिर पूछो"
+                      else "दोस्त, phone में internet नहीं चल रहा, इसलिए खबरें नहीं ला पाई")
+            else speak("@NAME@, $label की बड़ी खबरें सुनो: " +
                 headlines.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("। "))
         }.start()
+    }
+
+    private fun parseRssTitles(xml: String): List<String> {
+        val titles = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(xml).map { it.groupValues[1] }.toList()
+        return titles.drop(1).map { raw ->
+            raw.replace("<![CDATA[", "").replace("]]>", "")
+                .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+                .replace("&lt;", "<").replace("&gt;", ">")
+                .substringBeforeLast(" - ").trim()
+        }.filter { it.length >= 15 && !it.contains("Google समाचार") }.distinct().take(4)
     }
 
     private fun fetchHeadlines(query: String): List<String> {
@@ -474,16 +510,22 @@ class CommandProcessor(private val context: Context) {
             "https://news.google.com/rss/search?q=" + Uri.encode(query) +
                 "&hl=hi&gl=IN&ceid=IN:hi"
         val xml = httpGet(url) ?: return emptyList()
-        val titles = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
-            .findAll(xml).map { it.groupValues[1] }.toList()
-        // First <title> is the feed name, skip it.
-        return titles.drop(1).map { raw ->
-            raw.replace("<![CDATA[", "").replace("]]>", "")
-                .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
-                .replace("&lt;", "<").replace("&gt;", ">")
-                .substringBeforeLast(" - ").trim()
-        }.filter { it.length >= 20 && !it.contains("Google समाचार") && !it.contains("BBC News") }.distinct().take(4)
+        return parseRssTitles(xml)
     }
+
+    private fun bbcHeadlines(): List<String> {
+        val xml = httpGet("https://feeds.bbci.co.uk/hindi/rss.xml") ?: return emptyList()
+        return parseRssTitles(xml)
+    }
+
+    private fun hasInternet(): Boolean = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as android.net.ConnectivityManager
+        val net = cm.activeNetwork
+        val caps = if (net == null) null else cm.getNetworkCapabilities(net)
+        caps != null && caps.hasCapability(
+            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (e: Exception) { true }
 
     // ---------------- Internet Q&A (v3.3) ----------------
     // Any utterance that is not a device command is treated as a question.
@@ -495,39 +537,73 @@ class CommandProcessor(private val context: Context) {
         val q = cmd.trim()
         if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
         offlineAnswer(q)?.let { speak(it); return }
-        isAnswering = true
-        speak("हाँ बाबू, एक मिनट, अभी बताती हूँ!")
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        speak("हाँ @NAME@, एक मिनट, अभी बताती हूँ!")
         Thread {
-            val answer = try {
-                wikiAnswer("hi", cleanQuestion(q))
+            var answer: String? = null
+            try {
+                // Many fallbacks + retry: answer MUST come (Manish:
+                // "बताना ही होगा, ये नहीं कि नहीं बता पाऊंगा").
+                val topic = cleanQuestion(q)
+                answer = wikiAnswer("hi", topic)
+                    ?: wikiAnswer("hi", q)
                     ?: duckAnswer(q)
-                    ?: wikiAnswer("en", cleanQuestion(q))
-            } catch (e: Exception) { null }
-            isAnswering = false
-            speak(answer ?: "इसका जवाब नहीं मिला दोस्त")
+                    ?: wikiAnswer("en", topic)
+                    ?: googleSnippet(q)
+                    ?: wikiAnswer("hi", topic) // one retry (net hiccup)
+            } catch (t: Throwable) { answer = null }
+            finally { isAnswering = false; answeringSince = 0L }
+            // ALWAYS speak something — never silence.
+            speak(answer ?: if (hasInternet())
+                "दोस्त, इसका जवाब अभी नहीं मिला, दूसरे शब्दों में पूछो"
+                else "दोस्त, phone में internet नहीं चल रहा, इसलिए जवाब नहीं ला पाई")
         }.start()
     }
 
-    private fun offlineAnswer(q: String): String? = when {
-        containsAny(q, "प्रधानमंत्री", "प्रधान मंत्री", "prime minister") && containsAny(q, "भारत", "india", "देश") ->
-            "भारत के प्रधानमंत्री नरेंद्र मोदी हैं"
-        containsAny(q, "राष्ट्रपति", "president") && containsAny(q, "भारत", "india", "देश") ->
-            "भारत की राष्ट्रपति द्रौपदी मुर्मू हैं"
-        containsAny(q, "मुख्यमंत्री", "chief minister") && containsAny(q, "झारखंड", "jharkhand") ->
-            "झारखंड के मुख्यमंत्री हेमंत सोरेन हैं"
-        containsAny(q, "राजधानी", "capital") && containsAny(q, "झारखंड", "jharkhand") ->
-            "झारखंड की राजधानी रांची है"
-        containsAny(q, "राजधानी", "capital") && containsAny(q, "भारत", "india", "देश") ->
-            "भारत की राजधानी नई दिल्ली है"
-        containsAny(q, "राष्ट्रीय गान", "national anthem") ->
-            "भारत का राष्ट्रीय गान जन गण मन है"
-        containsAny(q, "राष्ट्रीय पशु", "national animal") ->
-            "भारत का राष्ट्रीय पशु बंगाल टाइगर है"
-        containsAny(q, "राष्ट्रीय पक्षी", "national bird") ->
-            "भारत का राष्ट्रीय पक्षी मोर है"
-        containsAny(q, "मुद्रा", "currency") && containsAny(q, "भारत", "india") ->
-            "भारत की मुद्रा रुपया है"
-        else -> null
+    /** Last-resort: Google search page snippet text. */
+    private fun googleSnippet(q: String): String? {
+        val html = httpGet("https://www.google.com/search?q=" + Uri.encode(q) +
+            "&hl=hi") ?: return null
+        val text = html.replace(Regex("<script.*?</script>", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("<style.*?</style>", RegexOption.DOT_MATCHES_ALL), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+            .replace(Regex("\\s+"), " ").trim()
+        // Find a sentence mentioning a query word, decent length.
+        val words = q.split(" ").filter { it.length >= 4 }
+        val sentences = text.split(Regex("(?<=[।.!?])\\s+"))
+        val hit = sentences.firstOrNull { sent ->
+            sent.length in 30..220 && words.any { sent.contains(it) } &&
+            !sent.contains("Google") && !sent.contains("कुकी") }
+        return shortAnswer(hit)
+    }
+
+    private fun offlineAnswer(q: String): String? {
+        // Fuzzy: one misheard word must not kill the answer. प्रधानमंत्री
+        // alone (even as प्रधान मंत्री / परधानमंत्री) is enough.
+        val pm = containsAny(q, "प्रधानमंत्री", "प्रधान मंत्री", "परधानमंत्री",
+            "परधान मंत्री", "prime minister", "पीएम") ||
+            (fuzzyHas(q, "प्रधानमंत्री", "प्रधान") && fuzzyHas(q, "मंत्री", "मन्त्री"))
+        if (pm) return "भारत के प्रधानमंत्री नरेंद्र मोदी हैं"
+        if (containsAny(q, "राष्ट्रपति", "president") || fuzzyHas(q, "राष्ट्रपति"))
+            return "भारत की राष्ट्रपति द्रौपदी मुर्मू हैं"
+        if (containsAny(q, "मुख्यमंत्री", "chief minister") || fuzzyHas(q, "मुख्यमंत्री"))
+            return "झारखंड के मुख्यमंत्री हेमंत सोरेन हैं"
+        if (containsAny(q, "राजधानी", "capital")) return when {
+            containsAny(q, "झारखंड", "jharkhand") -> "झारखंड की राजधानी रांची है"
+            containsAny(q, "बिहार", "bihar") -> "बिहार की राजधानी पटना है"
+            else -> "भारत की राजधानी नई दिल्ली है"
+        }
+        return when {
+            containsAny(q, "राष्ट्रीय गान", "national anthem") ->
+                "भारत का राष्ट्रीय गान जन गण मन है"
+            containsAny(q, "राष्ट्रीय पशु", "national animal") ->
+                "भारत का राष्ट्रीय पशु बंगाल टाइगर है"
+            containsAny(q, "राष्ट्रीय पक्षी", "national bird") ->
+                "भारत का राष्ट्रीय पक्षी मोर है"
+            containsAny(q, "मुद्रा", "currency") -> "भारत की मुद्रा रुपया है"
+            else -> null
+        }
     }
 
     /** Strip question words so Wikipedia search gets the topic. */
@@ -545,11 +621,25 @@ class CommandProcessor(private val context: Context) {
         var conn: HttpURLConnection? = null
         return try {
             conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 6000; conn.readTimeout = 8000
-            conn.setRequestProperty("User-Agent", "DostAssistant/3.3 (Android)")
-            if (conn.responseCode != 200) null
-            else conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        } catch (e: Exception) { null } finally { conn?.disconnect() }
+            conn.connectTimeout = 5000; conn.readTimeout = 7000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+            conn.setRequestProperty("Accept-Language", "hi-IN,hi;q=0.9,en;q=0.8")
+            if (conn.responseCode !in 200..299) null
+            else {
+                // Cap the read so a huge page/RSS cannot hang the answer.
+                val buf = ByteArray(8192); val out = java.io.ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    var n = input.read(buf)
+                    while (n > 0 && out.size() < 400000) {
+                        out.write(buf, 0, n); n = input.read(buf)
+                    }
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            }
+        } catch (t: Throwable) { null } finally { try { conn?.disconnect() } catch (e: Exception) {} }
     }
 
     private fun wikiAnswer(lang: String, topic: String): String? {
@@ -630,7 +720,7 @@ class CommandProcessor(private val context: Context) {
             }
             if (id == null) { speak("इस phone में flashlight नहीं मिली"); return }
             cm.setTorchMode(id, on)
-            speak(if (on) "हो गया बाबू, flashlight चालू कर दी" else "हो गया बाबू, flashlight बंद कर दी")
+            speak(if (on) "हो गया @NAME@, flashlight चालू कर दी" else "हो गया @NAME@, flashlight बंद कर दी")
         } catch (e: Exception) {
             speak("Flashlight चालू नहीं हो पाई")
         }
@@ -647,6 +737,39 @@ class CommandProcessor(private val context: Context) {
         }
     }
 
+    /** Find a saved contact whose name (fuzzy) appears in the utterance. */
+    private fun spotContactName(cmd: String): String? {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED) return null
+        val heard = cmd.split(" ").map { normalizeName(it) }.filter { it.length >= 3 }
+        if (heard.isEmpty()) return null
+        var best: String? = null; var bestScore = 0
+        try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME),
+                null, null, null)?.use { cursor ->
+                val seen = mutableSetOf<String>()
+                while (cursor.moveToNext()) {
+                    val display = cursor.getString(0) ?: continue
+                    if (!seen.add(display.lowercase(Locale.ROOT))) continue
+                    val ctoks = normalizeName(display).split(" ").filter { it.length >= 3 }
+                    var score = 0
+                    for (h in heard) for (c in ctoks) {
+                        score = maxOf(score, when {
+                            h == c -> 50
+                            c.startsWith(h) || h.startsWith(c) -> 40
+                            levenshtein(h, c) <= 1 -> 38
+                            levenshtein(h, c) <= 2 && h.length >= 5 -> 28
+                            else -> 0 })
+                    }
+                    if (score > bestScore) { bestScore = score; best = display }
+                }
+            }
+        } catch (e: Exception) {}
+        return if (bestScore >= 28) best else null
+    }
+
     /** "सतीश वर्मा को call करो" / "सतीश वर्मा के पास call करो" / "call Satish Verma" -> name */
     private fun extractCallName(cmd: String): String {
         val fillers = listOf(
@@ -655,7 +778,8 @@ class CommandProcessor(private val context: Context) {
             "phone lagao", "phone laga do", "phone karo", "phone kar", "phone",
             "फोन लगाओ", "फ़ोन लगाओ", "फोन करो", "फोन", "फ़ोन",
             "dial karo", "dial", "डायल करो", "डायल",
-            "बात कराओ", "बात करा दो", "बात करा", "lagao", "लगाओ", "karo", "करो",
+            "बात कराओ", "बात करा दो", "बात करा", "बात", "lagao", "लगाओ", "लगा दो", "लगा",
+            "काल", "कोल", "कौल", "मोबाइल", "mobile", "पास", "karo", "करो", "कर दो", "कर",
             "please", "ज़रा", "जरा", "zara", "मुझे", "mujhe", "my", "mera", "मेरा")
         var name = " $cmd "
         for (w in fillers.sortedByDescending { it.length }) name = name.replace(" $w ", " ")
@@ -683,7 +807,7 @@ class CommandProcessor(private val context: Context) {
             }
             else -> {
                 val (foundName, number, _) = matches[0]
-                speak("ठीक है बाबू, $foundName को call कर रही हूँ")
+                speak("ठीक है @NAME@, $foundName को call कर रही हूँ")
                 try {
                     context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -712,7 +836,7 @@ class CommandProcessor(private val context: Context) {
                 val number = cursor.getString(1) ?: continue
                 if (!seen.add(display.lowercase(Locale.ROOT))) continue
                 val score = nameScore(queryNorm, queryTokens, normalizeName(display))
-                if (score >= 45) scored.add(Triple(display, number, score))
+                if (score >= 32) scored.add(Triple(display, number, score))
             }
         }
         return scored.sortedByDescending { it.third }.take(3)
@@ -729,6 +853,7 @@ class CommandProcessor(private val context: Context) {
                 best = maxOf(best, when {
                     ct == qt -> 40
                     ct.startsWith(qt) || qt.startsWith(ct) -> 32
+                    qt.length >= 3 && ct.length >= 3 && ct.substring(0, 3) == qt.substring(0, 3) -> 26
                     levenshtein(qt, ct) <= 1 -> 30
                     levenshtein(qt, ct) <= 2 && qt.length >= 5 -> 22
                     else -> 0
