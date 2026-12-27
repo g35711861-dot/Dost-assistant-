@@ -88,11 +88,7 @@ class CommandProcessor(private val context: Context) {
                     // hib/hid/hif = male.
                     fun femaleScore(name: String): Int {
                         val n = name.lowercase(Locale.ROOT)
-                
-        // Fuzzy intent (v3.3): 1-2 words misheard should still work, like
-        // Google Assistant. Keyword spotting + ignore garbage/filler words.
-        fuzzyIntent(cmd)?.let { return it }
-        return when {
+                        return when {
                             n.contains("female") -> 3
                             Regex("hi[-_]in[-_]x[-_]hi[ace]([-_]|[$])").containsMatchIn(n) -> 2
                             n.contains("male") || Regex("hi[-_]in[-_]x[-_]hi[bdf]([-_]|[$])").containsMatchIn(n) -> -1
@@ -248,6 +244,9 @@ class CommandProcessor(private val context: Context) {
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
         }
+        // Fuzzy intent (v3.3): 1-2 words misheard should still work, like
+        // Google Assistant. Keyword spotting + ignore garbage/filler words.
+        fuzzyIntent(cmd)?.let { return it }
         return when {
             containsAny(cmd, "back करो", "back kar", "बैक करो", "बैक कर", "पीछे जाओ",
                 "पीछे करो", "वापस जाओ", "go back") -> { navigate("back"); true }
