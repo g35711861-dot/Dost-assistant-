@@ -25,7 +25,7 @@ import kotlin.math.min
  */
 class DostOverlay(private val context: Context) {
 
-    enum class State { LISTENING, SPEAKING, OFF }
+    enum class State { CALM, LISTENING, SPEAKING, OFF }
 
     @Volatile var state: State = State.OFF
         set(v) { field = v; view?.invalidate() }
@@ -135,6 +135,9 @@ class DostOverlay(private val context: Context) {
             val cx = width / 2f; val cy = height / 2f
             val r = min(width, height) / 2f - 4f
             val (core, ring) = when (state) {
+                // CALM: before wake word / silence — dim, no glow pulse.
+                State.CALM ->
+                    Color.parseColor("#164E63") to Color.parseColor("#155E75")
                 State.LISTENING ->
                     Color.parseColor("#F59E0B") to Color.parseColor("#22C55E")
                 State.SPEAKING ->
@@ -143,7 +146,7 @@ class DostOverlay(private val context: Context) {
                     Color.parseColor("#6B7280") to Color.parseColor("#374151")
             }
             // Pulsing glow halo (listening/speaking only).
-            if (state != State.OFF) {
+            if (state == State.LISTENING || state == State.SPEAKING) {
                 val glowR = r * (0.72f + 0.26f * pulse)
                 paint.style = Paint.Style.FILL
                 paint.color = Color.argb(

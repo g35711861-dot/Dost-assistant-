@@ -107,14 +107,19 @@ class CommandProcessor(private val context: Context) {
                             else -> 0
                         }
                     }
-                    val best = voices.maxWithOrNull(compareBy(
+                    val savedVoice = try {
+                        context.getSharedPreferences("dost_profile", Context.MODE_PRIVATE)
+                            .getString("tts_voice_name", null)
+                    } catch (e: Exception) { null }
+                    val best = voices.firstOrNull { it.name == savedVoice }
+                        ?: voices.maxWithOrNull(compareBy(
                         { femaleScore(it.name) },
                         { it.quality },
                         { if (it.isNetworkConnectionRequired) 1 else 0 }))
                     if (best != null) tts?.voice = best
                 } catch (e: Exception) {}
-                tts?.setPitch(1.15f)
-                tts?.setSpeechRate(1.04f)
+                tts?.setPitch(1.12f)
+                tts?.setSpeechRate(1.05f)
                 try { tts?.setAudioAttributes(speechAttributes) } catch (e: Exception) {}
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -191,6 +196,31 @@ class CommandProcessor(private val context: Context) {
         profilePrefs.edit().putString("user_name", name.trim()).apply()
     }
 
+    /** Voice picker (v5.0): Hindi voices on this phone, best first. */
+    fun hindiVoiceNames(): List<String> = try {
+        (tts?.voices?.filter {
+            (it.locale?.language == "hi" || it.locale?.language == "en") &&
+            !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+        } ?: emptyList())
+            .sortedWith(compareByDescending<android.speech.tts.Voice> {
+                if (it.locale?.language == "hi") 1 else 0
+            }.thenByDescending { it.quality })
+            .map { it.name }
+    } catch (e: Exception) { emptyList() }
+
+    fun currentVoiceName(): String? = try { tts?.voice?.name } catch (e: Exception) { null }
+
+    fun applyVoice(name: String): Boolean = try {
+        val v = tts?.voices?.firstOrNull { it.name == name }
+        if (v == null) false else {
+            tts?.voice = v
+            tts?.setPitch(1.12f); tts?.setSpeechRate(1.05f)
+            profilePrefs.edit().putString("tts_voice_name", name).apply()
+            speak("हैलो दोस्त, मैं JARVIS हूँ। ये आवाज़ कैसी लगी? अच्छी लगे तो यही रख लो")
+            true
+        }
+    } catch (e: Exception) { false }
+
     fun speak(rawText: String) {
         // Address: saved profile name, else दोस्त. NEVER @NAME@ (Manish
         // removed it, 27 Dec 2026: "@NAME@ बोलना नहीं है, दोस्त सिर्फ").
@@ -252,7 +282,7 @@ class CommandProcessor(private val context: Context) {
         // Code word only: strip हे/hey + दोस्त variants from the start,
         // repeatedly, so दोस्त never enters the command/contact name.
         val wakeRe = Regex(
-            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*")
+            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(jarvis|जार्विस|जारविस|दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*")
         while (true) {
             val next = wakeRe.replaceFirst(cmd, "").trim()
             if (next == cmd || next.isBlank()) break

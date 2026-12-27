@@ -1,5 +1,6 @@
 package com.manish.dost
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,87 +12,72 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
-import java.io.File
 import android.os.Handler
 import android.os.IBinder
-import android.media.AudioManager
-import android.os.Bundle
 import android.os.Looper
 import android.os.PowerManager
-import android.speech.RecognitionListener as AndroidRecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.util.Base64
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
-import android.Manifest
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import kotlin.math.sqrt
 
 /**
- * v3 hands-free wake word, NO mic cycling:
- * One continuous offline Vosk (Hindi model) AudioRecord stream runs in this
- * foreground service. The mic never turns on/off in a loop — it is one steady
- * stream. When "Hey दोस्त / दोस्त" is heard, the rest of the sentence (or the
- * next sentence within 10s) is taken as the command, executed, and the result
- * — or the exact reason for failure — is spoken back in Hindi.
- * While दोस्त itself is speaking, recognition is paused so it does not hear
- * its own voice, then resumed. Works offline; no internet needed to listen.
+ * JARVIS v5.0 — ONE continuous mic stream, never toggles.
  *
- * v3.2 self-echo fix: the old code resumed recognition on a FIXED timer
- * (2–4.5s) that often expired while TTS was still speaking a long reply
- * (e.g. "contacts में … दोनों मिले, किसे call करूँ"), so दोस्त heard its own
- * voice as a new command and looped. Now the recognizer is hard-paused
- * synchronously BEFORE TTS audio starts, stays paused until the real
- * UtteranceProgressListener reports every utterance done/error, plus a
- * 1.1s cooldown; results arriving during speech/cooldown and text matching
- * recently spoken TTS are discarded as echo.
+ * Manish (27 Dec 2026): "अगर मैं नहीं बोलता हूँ तो शांत रहने दो, मैं बोलता
+ * हूँ तो उसे सुनने दो" + code word only: "Hey Jarvis" (hey दोस्त also
+ * works) — only then listen actively.
+ *
+ * How: a single AudioRecord thread runs forever feeding one Vosk
+ * recognizer. There is NO Google SpeechRecognizer restart loop anymore
+ * (that was the mic on/off cycling). Silence = quiet: no beep, no
+ * prompt, overlay dim/calm. Voice activity (RMS energy) lights the
+ * overlay only while Manish actually speaks. Before the wake word,
+ * background speech is ignored. After wake, conversation mode: every
+ * utterance is a command until "सो जाओ".
+ *
+ * Command accuracy without mic cycling: the utterance audio captured
+ * from this same stream is transcribed by the free Gemini brain (if
+ * Manish saved his free key) — Hindi+English far better than small
+ * Vosk (WhatsApp vs YouTube). No key / offline / low-risk command ->
+ * Vosk text is used directly. While JARVIS speaks, audio is discarded
+ * (stream keeps running, mic indicator steady) so no self-echo.
  */
-class AssistantService : Service(), RecognitionListener {
+class AssistantService : Service() {
     private var model: Model? = null
-    private var speechService: SpeechService? = null
     private lateinit var processor: CommandProcessor
     private val handler = Handler(Looper.getMainLooper())
-    private var destroyed = false
-    private var awaitingCommandUntil = 0L
-    @Volatile private var busyUntil = 0L  // one task at a time
-    @Volatile private var ttsActive = false
-    @Volatile private var ignoreResultsUntil = 0L // speech + cooldown + grace
-    private var awaitingAfterSpeech = false // wake-only: next sentence = command
-    // Conversation mode (Manish, 27 Dec 2026): हे दोस्त only the FIRST
-    // time; after that commands work WITHOUT wake word for a window
-    // refreshed after every command, like Google Assistant.
-    @Volatile private var conversationUntil = 0L
-    // v3.6: conversation mode is INDEFINITE once woken. The old 45/90s
-    // window expired during silence/Google re-listen cycles (each restart
-    // did not refresh it), forcing "hey दोस्त" again and again.
+    @Volatile private var destroyed = false
     @Volatile private var conversationMode = false
-    private var noSpeechStreak = 0
+    @Volatile private var ttsActive = false
+    @Volatile private var ignoreUntil = 0L
+    @Volatile private var busy = false // transcribing / executing one task
     private var lastCommandText = ""
     private var lastCommandAt = 0L
-    // v3.5 hybrid recognition: Vosk small Hindi hears English app names
-    // badly (WhatsApp -> YouTube). Vosk now ONLY listens for the wake word;
-    // the actual command is heard by Google SpeechRecognizer (hi-IN),
-    // which understands Hindi + English far better. Vosk is the fallback
-    // when Google recognition is unavailable / offline.
-    private var googleRecognizer: SpeechRecognizer? = null
-    @Volatile private var googleListening = false
-    @Volatile private var voskRunning = false
-    private var googleErrors = 0
-    private var googleAvailable: Boolean? = null
-    private var savedMusicVolume = -1
-    private var wakeLock: PowerManager.WakeLock? = null
-    // v4.1 wake reliability: watchdog + model retry + overlay state.
     private var overlay: DostOverlay? = null
     @Volatile private var modelLoading = false
-    @Volatile private var lastVoskCallbackAt = 0L
-    @Volatile private var lastError: String? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var unlockReceiver: BroadcastReceiver? = null
+
+    // Continuous audio thread state
+    @Volatile private var audioThread: Thread? = null
+    @Volatile private var lastAudioAt = 0L
+    @Volatile private var speakingNow = false // VAD: Manish's voice present
+
     private val watchdog: Runnable = object : Runnable {
         override fun run() {
             if (destroyed) return
@@ -110,56 +96,33 @@ class AssistantService : Service(), RecognitionListener {
                 }
                 handler.postDelayed(this, 600); return
             }
-        busyUntil = 0L
-        val now = System.currentTimeMillis()
-        if (awaitingAfterSpeech || processor.awaitingReply) {
-            // Question was asked: Manish's NEXT sentence (after cooldown) is
-            // the command/answer — दोस्त's own question can never be it.
-            awaitingAfterSpeech = false
-            awaitingCommandUntil = now + 20000
-            setStatus("🎧 हाँ दोस्त, बोलिए…")
-            startGoogleListening()
-        } else if (conversationMode) {
-            // Conversation mode (indefinite): Google hears the next
-            // command, no wake word needed, ever, until "सो जाओ".
-            conversationUntil = Long.MAX_VALUE / 2
-            setStatus("🎧 सुन रहा हूँ — काम बोलिए, Hey दोस्त ज़रूरी नहीं")
-            startGoogleListening()
-        } else {
-            resumeVosk()
-            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
-        }
+            busy = false
+            overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
+                else DostOverlay.State.CALM
+            setStatus(if (conversationMode)
+                "🎧 JARVIS सुन रहा है — काम बोलो, Hey Jarvis ज़रूरी नहीं"
+                else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
         }
     }
-    // Safety net only: if TTS callbacks somehow never fire, don't stay deaf.
     private val speechWatchdog: Runnable = Runnable {
         if (!destroyed && ttsActive) onSpeechFinished()
     }
 
-    /** Called synchronously from speak() BEFORE TTS audio starts. */
     private fun onSpeechStart() {
         overlay?.state = DostOverlay.State.SPEAKING
-        cancelGoogleListening()
         ttsActive = true
-        busyUntil = Long.MAX_VALUE / 2
-        ignoreResultsUntil = Long.MAX_VALUE / 2
+        ignoreUntil = Long.MAX_VALUE / 2
         handler.removeCallbacks(resumeRunnable)
         handler.removeCallbacks(speechWatchdog)
         handler.postDelayed(speechWatchdog, 30000)
-        try { speechService?.setPause(true) } catch (e: Exception) {}
     }
 
-    /** All TTS utterances done/error: cooldown, then resume listening. */
     private fun onSpeechFinished() {
-        overlay?.state = DostOverlay.State.LISTENING
         if (!ttsActive) return
         ttsActive = false
         handler.removeCallbacks(speechWatchdog)
-        val resumeAt = System.currentTimeMillis() + COOLDOWN_MS
-        busyUntil = resumeAt
-        // Discard anything the recognizer emits from audio buffered during
-        // speech, plus a short grace window for echo tail/reverb.
-        ignoreResultsUntil = resumeAt + ECHO_GRACE_MS
+        // Cooldown + echo grace: discard audio, stream keeps running.
+        ignoreUntil = System.currentTimeMillis() + COOLDOWN_MS + ECHO_GRACE_MS
         handler.removeCallbacks(resumeRunnable)
         handler.postDelayed(resumeRunnable, COOLDOWN_MS)
     }
@@ -170,93 +133,66 @@ class AssistantService : Service(), RecognitionListener {
         processor = CommandProcessor(this)
         processor.onSpeechStart = { onSpeechStart() }
         processor.onSpeechFinished = { handler.post { onSpeechFinished() } }
-        // Android 14+: FGS type must be passed explicitly or the service
-        // dies on start (mic never listens until a manual tap retries).
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFICATION_ID,
-                    buildNotification("दोस्त सुन रही है"),
+                startForeground(NOTIFICATION_ID, buildNotification("JARVIS शांत है"),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            } else {
-                startForeground(NOTIFICATION_ID, buildNotification("दोस्त सुन रही है"))
-            }
+            } else startForeground(NOTIFICATION_ID, buildNotification("JARVIS शांत है"))
         } catch (e: Exception) {
-            lastError = "foreground: ${e.message}"
-            try { startForeground(NOTIFICATION_ID, buildNotification("दोस्त सुन रही है")) }
+            try { startForeground(NOTIFICATION_ID, buildNotification("JARVIS शांत है")) }
             catch (e2: Exception) {}
         }
         overlay = DostOverlay(this)
-        overlay?.state = DostOverlay.State.LISTENING
+        overlay?.state = DostOverlay.State.CALM
         overlay?.show()
         registerUnlockReceiver()
         handler.postDelayed(watchdog, 20000)
         try {
-            // Keep CPU awake so "हे दोस्त" is heard with screen off.
             wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dost:listening")
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listening")
             wakeLock?.setReferenceCounted(false)
             wakeLock?.acquire()
         } catch (e: Exception) {}
-        setStatus("⏳ दोस्त तैयार हो रही है (पहली बार थोड़ा समय लगेगा)…")
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED) {
-            lastError = "mic permission नहीं है"
-            setStatus("⚠️ Mic permission नहीं है — app में button 1 से permission दो, फिर हे दोस्त सुनूँगी")
+            setStatus("⚠️ Mic permission नहीं है — app में button 1 से permission दो")
             overlay?.state = DostOverlay.State.OFF
         }
+        setStatus("⏳ JARVIS तैयार हो रहा है…")
         loadModel()
     }
 
-
-    /**
-     * Load the bundled Hindi Vosk model. Retry path (v4.1): a stale or
-     * half-unpacked model dir from an update must not leave दोस्त deaf —
-     * delete it and unpack again; last resort, copy assets by hand.
-     */
     private fun loadModel(attempt: Int = 0) {
         if (destroyed || model != null || modelLoading) return
         modelLoading = true
         StorageService.unpack(this, "model-hi", "model",
             { unpacked: Model ->
-                modelLoading = false
-                model = unpacked
-                lastError = null
-                if (!destroyed) startListening()
+                modelLoading = false; model = unpacked
+                if (!destroyed) startAudioStream(greet = true)
             },
             { exception: IOException ->
                 modelLoading = false
-                lastError = "model: ${exception.message}"
-                when {
-                    attempt == 0 -> {
-                        // Wipe possibly-corrupt unpack and retry once.
-                        try { File(filesDir, "model").deleteRecursively() }
-                        catch (e: Exception) {}
-                        setStatus("⏳ Voice model फिर से तैयार कर रही हूँ…")
+                when (attempt) {
+                    0 -> {
+                        try { File(filesDir, "model").deleteRecursively() } catch (e: Exception) {}
                         handler.postDelayed({ loadModel(1) }, 500)
                     }
-                    attempt == 1 -> {
-                        // Manual asset copy fallback.
-                        Thread {
-                            try {
-                                val dest = File(filesDir, "model-hi-copy")
-                                if (!File(dest, "am/final.mdl").exists()) {
-                                    dest.deleteRecursively(); dest.mkdirs()
-                                    copyAssetDir("model-hi", dest)
-                                }
-                                val m = Model(dest.absolutePath)
-                                handler.post {
-                                    model = m; lastError = null
-                                    if (!destroyed) startListening()
-                                }
-                            } catch (e: Exception) {
-                                handler.post {
-                                    lastError = "model copy: ${e.message}"
-                                    setStatus("⚠️ Voice model तैयार नहीं हो पाया: ${e.message}")
-                                    overlay?.state = DostOverlay.State.OFF
-                                }
+                    1 -> Thread {
+                        try {
+                            val dest = File(filesDir, "model-hi-copy")
+                            if (!File(dest, "am/final.mdl").exists()) {
+                                dest.deleteRecursively(); dest.mkdirs()
+                                copyAssetDir("model-hi", dest)
                             }
-                        }.start()
-                    }
+                            val m = Model(dest.absolutePath)
+                            handler.post { model = m; if (!destroyed) startAudioStream(greet = true) }
+                        } catch (e: Exception) {
+                            handler.post {
+                                setStatus("⚠️ Voice model तैयार नहीं हो पाया: ${e.message}")
+                                overlay?.state = DostOverlay.State.OFF
+                            }
+                        }
+                    }.start()
                     else -> setStatus("⚠️ Voice model तैयार नहीं हो पाया: ${exception.message}")
                 }
             })
@@ -265,16 +201,13 @@ class AssistantService : Service(), RecognitionListener {
     private fun copyAssetDir(assetPath: String, dest: File) {
         val children = assets.list(assetPath) ?: return
         if (children.isEmpty()) {
-            assets.open(assetPath).use { input ->
-                dest.outputStream().use { input.copyTo(it) }
-            }
+            assets.open(assetPath).use { input -> dest.outputStream().use { input.copyTo(it) } }
             return
         }
         dest.mkdirs()
         for (child in children) copyAssetDir("$assetPath/$child", File(dest, child))
     }
 
-    /** Screen unlock / screen on: make sure listening is alive. */
     private fun registerUnlockReceiver() {
         try {
             val receiver = object : BroadcastReceiver() {
@@ -283,82 +216,61 @@ class AssistantService : Service(), RecognitionListener {
                 }
             }
             unlockReceiver = receiver
-            val filter = IntentFilter().apply {
-                addAction(Intent.ACTION_USER_PRESENT)
-                addAction(Intent.ACTION_SCREEN_ON)
-            }
-            registerReceiver(receiver, filter)
+            registerReceiver(receiver, IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_SCREEN_ON)
+            })
         } catch (e: Exception) {}
     }
 
-    /** Idempotent: whatever state we are in, end up listening. */
     private fun ensureListening() {
-        if (destroyed || ttsActive || processor.isSpeaking) return
+        if (destroyed) return
         overlay?.show()
-        overlay?.state = DostOverlay.State.LISTENING
         when {
             model == null -> loadModel()
-            googleListening -> {}
-            conversationMode -> startGoogleListening()
-            voskRunning -> try { speechService?.setPause(false) }
-                catch (e: Exception) { restartVosk() }
-            else -> startListening(greet = false)
+            audioThread == null || audioThread?.isAlive != true -> startAudioStream(greet = false)
         }
     }
 
-    private fun restartVosk() {
-        try { speechService?.stop() } catch (e: Exception) {}
-        try { speechService?.shutdown() } catch (e: Exception) {}
-        speechService = null
-        voskRunning = false
-        if (!destroyed && !ttsActive && !processor.isSpeaking)
-            startListening(greet = false)
-    }
-
-    /** Every 20s: dead recognizer / dead model / lost overlay -> revive. */
     private fun watchdogTick() {
-        if (ttsActive || processor.isSpeaking) return
         overlay?.show()
         val now = System.currentTimeMillis()
         when {
             model == null -> if (!modelLoading) loadModel()
-            !voskRunning && !googleListening -> ensureListening()
-            // Vosk stream silent for 3+ minutes in wake mode: the
-            // AudioRecord may have died (vivo mic reclaim). Restart it.
-            voskRunning && !conversationMode && lastVoskCallbackAt > 0 &&
-                now - lastVoskCallbackAt > 180000 -> {
-                lastError = "mic stream रुकी थी, फिर चालू की"
-                restartVosk()
+            audioThread == null || audioThread?.isAlive != true -> startAudioStream(greet = false)
+            // Stream produced no audio for 3+ min: mic may have been
+            // reclaimed by the phone. Restart the ONE stream quietly.
+            lastAudioAt > 0 && now - lastAudioAt > 180000 && !ttsActive -> {
+                audioThread?.interrupt(); audioThread = null
+                startAudioStream(greet = false)
             }
         }
-        // Keep the persistent notification honest.
         setStatus(lastStatus)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
-        if (intent?.action == ACTION_WAKE) {
-            // Default-assistant invocation (assist gesture / power button /
-            // locked screen): straight into conversation mode, listen now.
-            conversationMode = true
-            conversationUntil = Long.MAX_VALUE / 2
-            if (model != null && !ttsActive && !processor.isSpeaking) {
-                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
-            }
+        if (intent?.action == ACTION_PAUSE) {
+            conversationMode = false
+            setStatus("😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+            overlay?.state = DostOverlay.State.CALM
+            return START_STICKY
         }
-        // Any (re)start — app open, boot, unlock, default assistant —
-        // must end with दोस्त actually listening, no tap needed.
-        if (intent?.action != ACTION_WAKE) ensureListening()
+        if (intent?.action == ACTION_WAKE) {
+            conversationMode = true
+            if (model != null && !ttsActive && !processor.isSpeaking)
+                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            ensureListening()
+            return START_STICKY
+        }
+        ensureListening()
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // v3.9: swiping the app away must not kill wake listening.
-        try {
-            startForegroundService(Intent(this, AssistantService::class.java))
-        } catch (e: Exception) {}
+        try { startForegroundService(Intent(this, AssistantService::class.java)) }
+        catch (e: Exception) {}
         super.onTaskRemoved(rootIntent)
     }
 
@@ -366,88 +278,152 @@ class AssistantService : Service(), RecognitionListener {
         isRunning = false
         destroyed = true
         handler.removeCallbacksAndMessages(null)
-        cancelGoogleListening()
-        try { googleRecognizer?.destroy() } catch (e: Exception) {}
-        googleRecognizer = null
-        restoreBeepVolume()
-        try { speechService?.stop() } catch (e: Exception) {}
-        try { speechService?.shutdown() } catch (e: Exception) {}
-        speechService = null
+        audioThread?.interrupt(); audioThread = null
         try { model?.close() } catch (e: Exception) {}
         try { wakeLock?.release() } catch (e: Exception) {}
         wakeLock = null
-        handler.removeCallbacks(watchdog)
-        try { unlockReceiver?.let { unregisterReceiver(it) } }
-        catch (e: Exception) {}
+        try { unlockReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) {}
         overlay?.state = DostOverlay.State.OFF
         overlay?.hide(); overlay = null
         processor.shutdown()
-        setStatus("⏹ दोस्त बंद है — app खोलते ही खुद चालू हो जाएगी", notify = false)
+        setStatus("⏹ JARVIS बंद है — app खोलते ही खुद चालू हो जाएगा", notify = false)
         super.onDestroy()
     }
 
-    private fun startListening(greet: Boolean = true) {
-        val m = model ?: return
-        if (voskRunning) {
-            try { speechService?.setPause(false) } catch (e: Exception) {}
-            return
-        }
-        try {
-            val recognizer = Recognizer(m, 16000.0f)
-            speechService = SpeechService(recognizer, 16000.0f)
-            speechService?.startListening(this)
-            voskRunning = true
-            lastVoskCallbackAt = System.currentTimeMillis()
-            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
-            if (greet) {
-                // speak() hard-pauses recognition before audio starts (v3.2).
-                processor.speak("हे दोस्त, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
-            }
-        } catch (e: Exception) {
-            lastError = "mic: ${e.message}"; setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message} — app में mic permission check करो")
-            processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
-        }
-    }
-
-    private fun setStatus(text: String, notify: Boolean = true) {
-        lastStatus = text
-        sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, text))
-        if (notify && !destroyed) {
-            try {
-                getSystemService(NotificationManager::class.java)
-                    .notify(NOTIFICATION_ID, buildNotification(text))
-            } catch (e: Exception) {}
-        }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val channelId = "dost_listening"
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channelId, "दोस्त Assistant", NotificationManager.IMPORTANCE_LOW))
-        val openApp = PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 1,
-            Intent(this, AssistantService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, channelId)
-            .setContentTitle("दोस्त सुन रही है").setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentIntent(openApp)
-            .addAction(android.R.drawable.ic_media_pause, "बंद करो", stop)
-            .setOngoing(true).setOnlyAlertOnce(true).build()
-    }
-
-    private val wakeWords = listOf("हे दोस्त", "हेलो दोस्त", "हैलो दोस्त",
-        "है दोस्त", "ए दोस्त", "ओ दोस्त", "hey dost", "hello dost",
-        "दोस्तों", "दोस्त", "dost", "दोस", "दोस्तो")
-
     /**
-     * Text after the wake word, or null if no wake word present.
-     * v4.1 loose matching: Vosk Hindi often hears हे दोस्त as है दोस्त /
-     * दोस्तो / दोस — a token within edit-distance 1 of दोस्त/dost counts.
-     * दोस्त alone wakes her too.
+     * THE one continuous stream. AudioRecord is opened once and read
+     * forever; it is never stopped/restarted per utterance, so the mic
+     * indicator never cycles. VAD (RMS energy) only changes the overlay
+     * glow; silence stays quiet. Vosk endpointing gives utterances.
      */
+    private fun startAudioStream(greet: Boolean) {
+        val m = model ?: return
+        if (audioThread?.isAlive == true) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED) return
+        val thread = Thread {
+            var record: AudioRecord? = null
+            var recognizer: Recognizer? = null
+            try {
+                recognizer = Recognizer(m, 16000.0f)
+                val minBuf = AudioRecord.getMinBufferSize(16000,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                record = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    16000, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, 6400))
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    handler.post { setStatus("⚠️ Mic शुरू नहीं हो पाया — permission check करो") }
+                    return@Thread
+                }
+                record.startRecording()
+                lastAudioAt = System.currentTimeMillis()
+                handler.post {
+                    overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
+                        else DostOverlay.State.CALM
+                    setStatus(if (conversationMode) "🎧 JARVIS सुन रहा है — काम बोलो"
+                        else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+                    if (greet) processor.speak(
+                        "मैं JARVIS हूँ दोस्त। Hey Jarvis बोलकर काम बोल देना, चुप रहोगे तो मैं भी शांत रहूँगा")
+                }
+                val buffer = ByteArray(3200) // 100 ms of 16 kHz PCM16
+                val utterance = ByteArrayOutputStream()
+                var noiseFloor = 300.0
+                var silenceChunks = 0
+                while (!destroyed && !Thread.currentThread().isInterrupted) {
+                    val read = record.read(buffer, 0, buffer.size)
+                    if (read <= 0) { Thread.sleep(20); continue }
+                    lastAudioAt = System.currentTimeMillis()
+                    val rms = rmsOf(buffer, read)
+                    // Adaptive noise floor: quiet room -> low threshold.
+                    if (rms < noiseFloor) noiseFloor = noiseFloor * 0.95 + rms * 0.05
+                    val voice = rms > maxOf(noiseFloor * 2.2, 450.0)
+                    if (voice != speakingNow) {
+                        speakingNow = voice
+                        handler.post {
+                            if (!ttsActive && !destroyed) overlay?.state = when {
+                                voice -> DostOverlay.State.LISTENING
+                                conversationMode -> DostOverlay.State.LISTENING
+                                else -> DostOverlay.State.CALM
+                            }
+                        }
+                    }
+                    val now = System.currentTimeMillis()
+                    if (ttsActive || processor.isSpeaking || now < ignoreUntil || busy) {
+                        // JARVIS speaking / echo cooldown / one task at a
+                        // time: discard audio, keep stream running.
+                        utterance.reset(); silenceChunks = 0
+                        try { recognizer.reset() } catch (e: Exception) {}
+                        continue
+                    }
+                    if (voice) { silenceChunks = 0; utterance.write(buffer, 0, read) }
+                    else {
+                        silenceChunks++
+                        // Keep a little trailing audio, cap memory (30 s).
+                        if (utterance.size() in 1..960000) utterance.write(buffer, 0, read)
+                    }
+                    val endpoint = try {
+                        recognizer.acceptWaveForm(buffer, read)
+                    } catch (e: Exception) { false }
+                    if (!endpoint) {
+                        // Partial: wake word caught mid-sentence -> light up.
+                        try {
+                            val partial = JSONObject(recognizer.partialResult)
+                                .optString("partial").trim()
+                            if (partial.length >= 3 && afterWake(partial) != null &&
+                                !conversationMode) {
+                                conversationMode = true
+                                handler.post {
+                                    overlay?.state = DostOverlay.State.LISTENING
+                                    setStatus("🎧 JARVIS जाग गया — काम बोलो")
+                                }
+                            }
+                        } catch (e: Exception) {}
+                        continue
+                    }
+                    val text = try {
+                        JSONObject(recognizer.result).optString("text").trim()
+                    } catch (e: Exception) { "" }
+                    val audio = utterance.toByteArray()
+                    utterance.reset(); silenceChunks = 0
+                    if (text.isNotBlank()) {
+                        handler.post { onUtterance(text, audio) }
+                    }
+                }
+            } catch (e: Exception) {
+                if (!destroyed) handler.post {
+                    setStatus("⚠️ सुनने में दिक्कत (${e.message}) — खुद फिर चालू कर रहा हूँ")
+                    overlay?.state = DostOverlay.State.OFF
+                    handler.postDelayed({ ensureListening() }, 3000)
+                }
+            } finally {
+                try { record?.stop() } catch (e: Exception) {}
+                try { record?.release() } catch (e: Exception) {}
+                try { recognizer?.close() } catch (e: Exception) {}
+                if (audioThread === Thread.currentThread()) audioThread = null
+            }
+        }
+        thread.isDaemon = true
+        audioThread = thread
+        thread.start()
+    }
+
+    private fun rmsOf(buffer: ByteArray, read: Int): Double {
+        var sum = 0.0; var count = 0
+        var i = 0
+        while (i + 1 < read) {
+            val sample = (buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)
+            val signed = if (sample > 32767) sample - 65536 else sample
+            sum += signed.toDouble() * signed; count++
+            i += 2
+        }
+        return if (count == 0) 0.0 else sqrt(sum / count)
+    }
+
+    private val wakeWords = listOf("हे जार्विस", "हेलो जार्विस", "हैलो जार्विस",
+        "hey jarvis", "hello jarvis", "जार्विस", "जारविस", "jarvis",
+        "हे दोस्त", "हेलो दोस्त", "हैलो दोस्त", "है दोस्त", "ए दोस्त",
+        "ओ दोस्त", "hey dost", "hello dost", "दोस्तों", "दोस्त", "dost")
+
     private fun afterWake(text: String): String? {
         val lower = text.lowercase(Locale.ROOT).trim()
         for (w in wakeWords) {
@@ -457,7 +433,8 @@ class AssistantService : Service(), RecognitionListener {
         val tokens = lower.split(" ").filter { it.isNotBlank() }
         for (i in tokens.indices) {
             val t = tokens[i]
-            if (t.contains("दोस्त") || editDistance(t, "दोस्त") <= 1 ||
+            if (t.contains("दोस्त") || t.contains("जार्विस") || t.contains("जारविस") ||
+                editDistance(t, "दोस्त") <= 1 || editDistance(t, "jarvis") <= 1 ||
                 editDistance(t, "dost") <= 1) {
                 return tokens.drop(i + 1).joinToString(" ").trim()
             }
@@ -485,13 +462,10 @@ class AssistantService : Service(), RecognitionListener {
             "stop listening", "so jao").any { t.contains(it) }
     }
 
-
-    /** "हे दोस्त" is only a code word: strip it completely from the start
-     *  so it never leaks into the command or a contact name. */
     private fun stripWake(command: String): String {
         var cmd = command.trim()
         val re = Regex(
-            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*",
+            "^(hey|hello|हेलो|हैलो|हे|हेड|ए|ओ)?\\s*(jarvis|जार्विस|जारविस|दोस्तों|दोस्त|dosto|dost)\\s*[,।]?\\s*",
             RegexOption.IGNORE_CASE)
         while (true) {
             val next = re.replaceFirst(cmd, "").trim()
@@ -499,6 +473,129 @@ class AssistantService : Service(), RecognitionListener {
             cmd = next
         }
         return cmd
+    }
+
+    /** One finished utterance from the continuous stream. */
+    private fun onUtterance(text: String, audio: ByteArray) {
+        if (destroyed || ttsActive || processor.isSpeaking || busy) return
+        val now = System.currentTimeMillis()
+        if (now < ignoreUntil) return
+        if (now - processor.lastSpeechEndedAt < 3000 && processor.isEcho(text)) return
+        val rest = afterWake(text)
+        when {
+            rest != null && rest.length >= 3 -> {
+                conversationMode = true
+                handleCommandText(rest, text, audio, wakeInAudio = true)
+            }
+            rest != null -> {
+                // Code word only: now listen actively for the command.
+                conversationMode = true
+                overlay?.state = DostOverlay.State.LISTENING
+                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            }
+            conversationMode || processor.awaitingReply -> {
+                handleCommandText(text.lowercase(Locale.ROOT), text, audio,
+                    wakeInAudio = false)
+            }
+            isClearCommand(text) -> {
+                conversationMode = true
+                handleCommandText(text.lowercase(Locale.ROOT), text, audio,
+                    wakeInAudio = false)
+            }
+            else -> {
+                // Before wake: background speech ignored, stay quiet.
+                overlay?.state = DostOverlay.State.CALM
+            }
+        }
+    }
+
+    /**
+     * Accuracy without mic cycling: if Manish saved his free Gemini
+     * key and this is not a low-risk command Vosk hears reliably,
+     * transcribe the captured utterance audio with Gemini (same
+     * stream, no extra mic session). Any failure -> Vosk text.
+     */
+    private fun handleCommandText(command: String, heard: String,
+                                  audio: ByteArray, wakeInAudio: Boolean) {
+        val key = geminiKey()
+        if (key == null || audio.size < 16000 || isLowRiskExact(command) ||
+            isStopListening(command)) {
+            executeCommand(command, heard)
+            return
+        }
+        busy = true
+        setStatus("👂 सुना, समझ रहा हूँ…")
+        Thread {
+            val transcript = try { geminiTranscribe(key, audio) }
+                catch (t: Throwable) { null }
+            handler.post {
+                busy = false
+                if (destroyed) return@post
+                val clean = transcript?.trim().orEmpty()
+                if (clean.length >= 2) {
+                    val rest = afterWake(clean)
+                    executeCommand(
+                        if (rest != null && rest.length >= 3) rest
+                        else clean.lowercase(Locale.ROOT), clean)
+                } else executeCommand(command, heard)
+            }
+        }.start()
+    }
+
+    private fun geminiKey(): String? =
+        getSharedPreferences("dost_profile", Context.MODE_PRIVATE)
+            .getString("gemini_api_key", null)?.trim()?.takeIf { it.length > 10 }
+
+    private fun geminiTranscribe(key: String, pcm: ByteArray): String? {
+        val wav = wavBytes(pcm)
+        val prompt = "Transcribe this speech exactly as spoken. The speaker " +
+            "uses Hindi, English, Hinglish, Nagpuri or Khortha. Write Hindi " +
+            "words in Devanagari, English words (app names like WhatsApp, " +
+            "YouTube) in English. Reply with ONLY the transcription, nothing else."
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject()
+            .put("role", "user").put("parts", JSONArray()
+                .put(JSONObject().put("text", prompt))
+                .put(JSONObject().put("inlineData", JSONObject()
+                    .put("mimeType", "audio/wav")
+                    .put("data", Base64.encodeToString(wav, Base64.NO_WRAP)))))))
+            .put("generationConfig", JSONObject()
+                .put("temperature", 0).put("maxOutputTokens", 200))
+        for (modelName in listOf("gemini-2.5-flash", "gemini-2.0-flash")) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL("https://generativelanguage.googleapis.com/v1beta/models/" +
+                    modelName + ":generateContent").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 6000; conn.readTimeout = 15000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("x-goog-api-key", key)
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode !in 200..299) continue
+                val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                val text = JSONObject(resp).optJSONArray("candidates")
+                    ?.optJSONObject(0)?.optJSONObject("content")
+                    ?.optJSONArray("parts")?.optJSONObject(0)
+                    ?.optString("text")?.trim()
+                if (!text.isNullOrBlank()) return text.replace("\n", " ").trim()
+            } catch (e: Exception) {
+            } finally { try { conn?.disconnect() } catch (e: Exception) {} }
+        }
+        return null
+    }
+
+    private fun wavBytes(pcm: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeIntLE(v: Int) { for (i in 0..3) out.write((v shr (8 * i)) and 0xFF) }
+        fun writeShortLE(v: Int) { for (i in 0..1) out.write((v shr (8 * i)) and 0xFF) }
+        out.write("RIFF".toByteArray(Charsets.US_ASCII)); writeIntLE(36 + pcm.size)
+        out.write("WAVE".toByteArray(Charsets.US_ASCII))
+        out.write("fmt ".toByteArray(Charsets.US_ASCII)); writeIntLE(16)
+        writeShortLE(1); writeShortLE(1); writeIntLE(16000); writeIntLE(32000)
+        writeShortLE(2); writeShortLE(16)
+        out.write("data".toByteArray(Charsets.US_ASCII)); writeIntLE(pcm.size)
+        out.write(pcm)
+        return out.toByteArray()
     }
 
     private fun executeCommand(rawCommand: String, heardFull: String) {
@@ -510,9 +607,7 @@ class AssistantService : Service(), RecognitionListener {
         }
         if (isStopListening(command)) {
             conversationMode = false
-            conversationUntil = 0
-            awaitingCommandUntil = 0
-            processor.speak("ठीक है दोस्त, सो रही हूँ। Hey दोस्त बोलोगे तो जाग जाऊँगी")
+            processor.speak("ठीक है दोस्त, शांत हो रहा हूँ। Hey Jarvis बोलोगे तो जाग जाऊँगा")
             return
         }
         conversationMode = true
@@ -521,80 +616,31 @@ class AssistantService : Service(), RecognitionListener {
         lastCommandText = command; lastCommandAt = now
         setStatus("👂 सुना: “$heardFull”\n▶ काम: $command")
         Toast.makeText(this, "सुना: $heardFull", Toast.LENGTH_SHORT).show()
-        // Busy from now until TTS actually finishes + cooldown (v3.2).
-        busyUntil = Long.MAX_VALUE / 2
-        conversationUntil = Long.MAX_VALUE / 2 // indefinite conversation mode
-        val handled = try {
-            processor.handle(command)
-        } catch (t: Throwable) {
-            processor.speak("ये काम नहीं हो पाया दोस्त")
-            true
-        }
+        saveHistory(command)
+        busy = true
+        val handled = try { processor.handle(command) }
+            catch (t: Throwable) { processor.speak("ये काम नहीं हो पाया दोस्त"); true }
         if (!handled) {
-            // Always speak WHY it could not be done.
             processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
             setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
         }
         if (!processor.isSpeaking && !processor.isAnswering) {
-            // Path that spoke nothing: ALWAYS say something, never silence.
             processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
         }
+        // busy clears in resumeRunnable after TTS + cooldown.
+        if (!processor.isSpeaking && !processor.isAnswering) busy = false
     }
 
-    private fun onHeardText(text: String) {
-        val clean = text.trim()
-        if (clean.isBlank() || destroyed) return
-        val now = System.currentTimeMillis()
-        // One task at a time + self-echo guard: while दोस्त is speaking, in
-        // cooldown, or within the echo grace window, discard everything —
-        // wake words included. No prompt until this task is done.
-        if (ttsActive || processor.isSpeaking) return
-        if (now < busyUntil || now < ignoreResultsUntil) return
-        if (now - processor.lastSpeechEndedAt < 3000 && processor.isEcho(clean)) return
-        val rest = afterWake(clean)
-        when {
-            rest != null && rest.length >= 3 && isLowRiskExact(rest) -> {
-                awaitingCommandUntil = 0
-                executeCommand(rest, clean)
-            }
-            rest != null && rest.length >= 3 -> {
-                // Vosk heard wake + something, but its command hearing is
-                // unreliable (WhatsApp -> YouTube). Google hears it properly.
-                awaitingAfterSpeech = true
-                awaitingCommandUntil = 0
-                conversationMode = true
-                conversationUntil = Long.MAX_VALUE / 2
-                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
-            }
-            rest != null -> {
-                // Only "Hey दोस्त" heard — sentence AFTER the reply+cooldown
-                // is the command (awaiting window opens in resumeRunnable).
-                awaitingAfterSpeech = true
-                awaitingCommandUntil = 0
-                conversationMode = true
-                conversationUntil = Long.MAX_VALUE / 2
-                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
-            }
-            now < awaitingCommandUntil -> {
-                awaitingCommandUntil = 0
-                executeCommand(clean.lowercase(Locale.ROOT), clean)
-            }
-            conversationMode -> {
-                // Conversation mode: no wake word needed.
-                executeCommand(clean.lowercase(Locale.ROOT), clean)
-            }
-            isClearCommand(clean) -> {
-                // Clear commands always work without wake word.
-                executeCommand(clean.lowercase(Locale.ROOT), clean)
-            }
-            else -> {
-                // Background speech: ignore, keep listening.
-                setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
-            }
-        }
+    private fun saveHistory(command: String) {
+        try {
+            val prefs = getSharedPreferences("jarvis_history", Context.MODE_PRIVATE)
+            val old = prefs.getString("tasks", "") ?: ""
+            val lines = (listOf(command) + old.split("\n").filter { it.isNotBlank() })
+                .take(50)
+            prefs.edit().putString("tasks", lines.joinToString("\n")).apply()
+        } catch (e: Exception) {}
     }
 
-    /** Very clear command phrases accepted even without wake word. */
     private fun isClearCommand(text: String): Boolean {
         val t = text.lowercase(Locale.ROOT)
         val device = listOf("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "लाइट", "बत्ती")
@@ -605,307 +651,65 @@ class AssistantService : Service(), RecognitionListener {
             listOf("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "facebook", "फेसबुक",
                 "instagram", "इंस्टाग्राम", "camera", "कैमरा", "gallery", "गैलरी")
                 .any { t.contains(it) }
-        val call = listOf("कॉल", "काल", "call").any { t.contains(it) } &&
-            t.split(" ").size >= 3
         val nav = t == "back करो" || t == "बैक करो" || t == "home जाओ" || t == "होम जाओ"
         val news = listOf("खबर सुनाओ", "खबर बताओ", "news सुनाओ", "न्यूज़ सुनाओ")
             .any { t.contains(it) }
-        return device || openApp || call || nav || news
+        return device || openApp || nav || news
     }
 
-
-    /** Low-risk commands Vosk hearing is trusted for (no app/call names). */
     private fun isLowRiskExact(text: String): Boolean {
         val t = text.lowercase(Locale.ROOT)
         val torch = listOf("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "बत्ती", "लाइट")
             .any { t.contains(it) }
         val nav = listOf("back", "बैक", "home", "होम", "पीछे").any { t.contains(it) }
-        val exactApp = listOf("whatsapp", "व्हाट्सएप", "वाट्सएप").any { t.contains(it) }
-        return torch || nav || exactApp
+        return torch || nav
     }
 
-    private fun resumeVosk() {
-        if (destroyed) return
-        if (voskRunning) {
-            try { speechService?.setPause(false) } catch (e: Exception) {}
-        } else {
-            startListening(greet = false)
-        }
-    }
-
-    private fun stopVoskForGoogle() {
-        if (!voskRunning) return
-        voskRunning = false
-        try { speechService?.stop() } catch (e: Exception) {}
-        try { speechService?.shutdown() } catch (e: Exception) {}
-        speechService = null
-    }
-
-    private fun muteBeep() {
-        try {
-            val am = getSystemService(AudioManager::class.java)
-            if (savedMusicVolume < 0) {
-                savedMusicVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            }
-        } catch (e: Exception) {}
-    }
-
-    private fun restoreBeepVolume() {
-        if (savedMusicVolume < 0) return
-        try {
-            getSystemService(AudioManager::class.java)
-                .setStreamVolume(AudioManager.STREAM_MUSIC, savedMusicVolume, 0)
-        } catch (e: Exception) {}
-        savedMusicVolume = -1
-    }
-
-    private fun cancelGoogleListening() {
-        if (!googleListening) return
-        googleListening = false
-        try { googleRecognizer?.cancel() } catch (e: Exception) {}
-        restoreBeepVolume()
-    }
-
-    /**
-     * Google SpeechRecognizer hears the command (hi-IN: Hindi + English
-     * mix, and much Nagpuri/Khortha which is Hindi-close Devanagari).
-     * Falls back to Vosk command hearing if unavailable/offline.
-     */
-    private fun startGoogleListening() {
-        if (destroyed || googleListening || ttsActive || processor.isSpeaking) return
-        val available = googleAvailable ?: try {
-            SpeechRecognizer.isRecognitionAvailable(this)
-        } catch (e: Exception) { false }
-        googleAvailable = available
-        if (!available) { fallbackToVosk(); return }
-        stopVoskForGoogle()
-        // Small delay so Vosk fully releases the mic before Google takes it.
-        handler.postDelayed({
-            if (destroyed || ttsActive || processor.isSpeaking || googleListening) return@postDelayed
+    private fun setStatus(text: String, notify: Boolean = true) {
+        lastStatus = text
+        sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, text))
+        if (notify && !destroyed) {
             try {
-                if (googleRecognizer == null) {
-                    googleRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-                    googleRecognizer?.setRecognitionListener(googleListener)
-                }
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
-                    putExtra("android.speech.extra.ADDITIONAL_LANGUAGES",
-                        arrayOf("en-IN", "hi-IN"))
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2500L)
-                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-                }
-                muteBeep()
-                googleListening = true
-                googleRecognizer?.startListening(intent)
-                setStatus("🎧 सुन रही हूँ दोस्त — काम बोलो")
-            } catch (e: Exception) {
-                googleListening = false
-                restoreBeepVolume()
-                fallbackToVosk()
-            }
-        }, 300)
-    }
-
-    private fun fallbackToVosk() {
-        // Google unavailable/offline: Vosk hears commands meanwhile, but
-        // conversation mode stays ON and Google is retried periodically.
-        awaitingCommandUntil = System.currentTimeMillis() + 20000
-        resumeVosk()
-        setStatus("🎧 सुन रहा हूँ — काम बोलिए")
-        if (conversationMode) {
-            handler.postDelayed({
-                if (!destroyed && conversationMode && !ttsActive &&
-                    !processor.isSpeaking && !googleListening) {
-                    googleErrors = 0
-                    startGoogleListening()
-                }
-            }, 30000)
+                getSystemService(NotificationManager::class.java)
+                    .notify(NOTIFICATION_ID, buildNotification(text))
+            } catch (e: Exception) {}
         }
     }
 
-    private fun googleWindowActive(): Boolean {
-        val now = System.currentTimeMillis()
-        return conversationMode || now < awaitingCommandUntil ||
-            processor.awaitingReply
-    }
-
-    private val googleListener: AndroidRecognitionListener =
-        object : AndroidRecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { restoreBeepVolume() }
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {
-                val list = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val first = list?.firstOrNull()?.trim().orEmpty()
-                if (first.isNotBlank()) setStatus("👂 सुन रही हूँ: “$first”")
-            }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-            override fun onResults(results: Bundle?) {
-                googleListening = false
-                restoreBeepVolume()
-                googleErrors = 0
-                noSpeechStreak = 0
-                val list = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?: arrayListOf()
-                val best = pickBestResult(list)
-                if (best.isBlank()) { onGoogleNoSpeech(); return }
-                awaitingCommandUntil = 0
-                val rest = afterWake(best)
-                val command = if (rest != null && rest.length >= 3) rest
-                    else best.lowercase(Locale.ROOT)
-                executeCommand(command, best)
-            }
-            override fun onError(error: Int) {
-                googleListening = false
-                restoreBeepVolume()
-                if (destroyed || ttsActive || processor.isSpeaking) return
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onGoogleNoSpeech()
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                    SpeechRecognizer.ERROR_SERVER -> {
-                        // Offline: Vosk fallback hears the command.
-                        googleErrors++
-                        if (googleErrors >= 2) fallbackToVosk()
-                        else handler.postDelayed({
-                            if (!destroyed && !ttsActive &&
-                                !processor.isSpeaking) startGoogleListening()
-                        }, 600)
-                    }
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-                    SpeechRecognizer.ERROR_CLIENT -> {
-                        try { googleRecognizer?.destroy() } catch (e: Exception) {}
-                        googleRecognizer = null
-                        handler.postDelayed({
-                            if (googleWindowActive()) startGoogleListening()
-                            else resumeVosk()
-                        }, 700)
-                    }
-                    else -> {
-                        googleErrors++
-                        if (googleErrors >= 3) fallbackToVosk()
-                        else if (googleWindowActive())
-                            handler.postDelayed({ startGoogleListening() }, 600)
-                        else resumeVosk()
-                    }
-                }
-            }
-        }
-
-    private fun onGoogleNoSpeech() {
-        if (destroyed || ttsActive || processor.isSpeaking) return
-        if (conversationMode || googleWindowActive()) {
-            // Indefinite conversation mode: quietly re-listen forever
-            // (gentle backoff, no beep, no prompt, no wake word needed).
-            noSpeechStreak++
-            val delay = if (noSpeechStreak > 6) 1500L else 450L
-            handler.postDelayed({
-                if (!destroyed && !ttsActive && !processor.isSpeaking &&
-                    !googleListening) startGoogleListening()
-            }, delay)
-        } else {
-            resumeVosk()
-            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
-        }
-    }
-
-    /** Prefer the alternative containing a known command/app/question word. */
-    private fun pickBestResult(list: List<String>): String {
-        val clean = list.map { it.trim() }.filter { it.isNotBlank() }
-        if (clean.isEmpty()) return ""
-        val keys = listOf("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "call",
-            "कॉल", "फोन", "flashlight", "टॉर्च", "खोल", "बंद", "चालू", "खबर",
-            "न्यूज़", "news", "back", "बैक", "गाना", "मौसम", "कौन", "क्या",
-            "कैसे", "कब", "कहाँ", "बताओ", "बताव", "सुनाओ", "सुनाव", "लगाओ", "लगाव")
-        var best = clean[0]
-        var bestScore = -1
-        for (c in clean) {
-            val lower = c.lowercase(Locale.ROOT)
-            var score = 0
-            for (k in keys) if (lower.contains(k)) score++
-            if (score > bestScore) { bestScore = score; best = c }
-        }
-        return best
-    }
-
-    override fun onPartialResult(hypothesis: String?) {
-        lastVoskCallbackAt = System.currentTimeMillis()
-        if (hypothesis.isNullOrBlank() || ttsActive || processor.isSpeaking) return
-        if (System.currentTimeMillis() < ignoreResultsUntil) return
-        try {
-            val partial = JSONObject(hypothesis).optString("partial").trim()
-            val rest = if (partial.length >= 3) afterWake(partial) else null
-            if (rest != null) {
-                setStatus("👂 सुन रहा हूँ: “$partial”")
-                // Wake caught mid-sentence: switch to Google NOW so it
-                // hears the actual command that follows, accurately.
-                if (rest.isBlank() && !googleListening &&
-                    System.currentTimeMillis() >= busyUntil) {
-                    conversationMode = true
-                    conversationUntil = Long.MAX_VALUE / 2
-                    awaitingCommandUntil = System.currentTimeMillis() + 20000
-                    startGoogleListening()
-                }
-            }
-        } catch (e: Exception) {}
-    }
-
-    override fun onResult(hypothesis: String?) {
-        lastVoskCallbackAt = System.currentTimeMillis()
-        if (hypothesis.isNullOrBlank()) return
-        try {
-            onHeardText(JSONObject(hypothesis).optString("text"))
-        } catch (e: Exception) {}
-    }
-
-    override fun onFinalResult(hypothesis: String?) = onResult(hypothesis)
-
-    override fun onError(exception: Exception?) {
-        // v4.1: do NOT speak here — TTS pauses the mic and the spoken
-        // instruction itself kept दोस्त deaf. Just restart quietly and
-        // put the reason in status/notification for Manish to see.
-        val msg = exception?.message ?: "unknown"
-        lastError = msg
-        lastVoskCallbackAt = System.currentTimeMillis()
-        setStatus("⚠️ सुनने में दिक्कत ($msg) — खुद फिर चालू कर रही हूँ, हे दोस्त बोलो")
-        overlay?.state = DostOverlay.State.OFF
-        handler.postDelayed({
-            if (!destroyed && !ttsActive && !processor.isSpeaking) {
-                overlay?.state = DostOverlay.State.LISTENING
-                restartVosk()
-            }
-        }, 3000)
-    }
-
-    override fun onTimeout() {
-        setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+    private fun buildNotification(text: String): Notification {
+        val channelId = "jarvis_listening"
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(channelId, "JARVIS", NotificationManager.IMPORTANCE_LOW))
+        val openApp = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val pause = PendingIntent.getService(this, 2,
+            Intent(this, AssistantService::class.java).setAction(ACTION_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, AssistantService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, channelId)
+            .setContentTitle("JARVIS").setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_media_pause, "शांत करो", pause)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "बंद करो", stop)
+            .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
     companion object {
         const val ACTION_STOP = "com.manish.dost.STOP"
+        const val ACTION_PAUSE = "com.manish.dost.PAUSE"
         const val ACTION_WAKE = "com.manish.dost.WAKE"
         const val ACTION_STATUS = "com.manish.dost.STATUS"
         const val EXTRA_STATUS = "status"
         const val EXTRA_CONTINUOUS = "continuous"
         @Volatile var isRunning: Boolean = false
         @Volatile var lastStatus: String =
-            "🎧 दोस्त खुद चालू हो जाएगी — बस Hey दोस्त बोलिए"
+            "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा"
         private const val NOTIFICATION_ID = 1001
-        private const val COOLDOWN_MS = 1100L   // silence after TTS ends
-        private const val ECHO_GRACE_MS = 700L  // discard buffered echo results
+        private const val COOLDOWN_MS = 1100L
+        private const val ECHO_GRACE_MS = 700L
     }
 }
