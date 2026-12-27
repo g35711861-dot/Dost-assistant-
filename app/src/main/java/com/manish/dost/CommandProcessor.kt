@@ -259,6 +259,44 @@ class CommandProcessor(private val context: Context) {
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
         }
+        // v3.9 HARD RULE (Manish phone test): a question is NEVER a call.
+        // "भारत का प्रधानमंत्री कौन है" was turning into "Bahadur Yadav को
+        // call करूँ?" because कौन misheard as कॉल/काल triggered fuzzy call
+        // intent and loose contact matching invented a person. Questions
+        // route to Q&A/news BEFORE any contact matching, always.
+        if (isQuestion(cmd)) {
+            when {
+                containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज") ->
+                    speakNews(cmd)
+                containsAny(cmd, "मौसम", "weather", "बारिश", "तापमान") -> {
+                    var place = extractName(cmd, listOf("मौसम", "weather", "का", "कैसा है",
+                        "बताओ", "बारिश होगी", "तापमान", "में", "आज"))
+                    if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih"))
+                        place = "Giridih Jharkhand"
+                    openUrl("https://www.google.com/search?q=" +
+                        Uri.encode("$place weather"), "$place का मौसम खोल रहा हूँ")
+                }
+                containsAny(cmd, "कितने बजे", "समय", "time") -> {
+                    val now = java.text.SimpleDateFormat("h:mm a",
+                        Locale("hi", "IN")).format(java.util.Date())
+                    speak("अभी $now बजे हैं")
+                }
+                containsAny(cmd, "तारीख", "कौन सा दिन", "date") -> {
+                    val d = java.text.SimpleDateFormat("EEEE, d MMMM yyyy",
+                        Locale("hi", "IN")).format(java.util.Date())
+                    speak("आज $d है")
+                }
+                containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") ->
+                    speak("मैं आपकी दोस्त हूँ @NAME@, आपकी अपनी personal assistant")
+                containsAny(cmd, "मेरा नाम") ->
+                    speak(savedName()?.let { "आपका नाम $it है" }
+                        ?: "नाम अभी save नहीं है दोस्त")
+                containsAny(cmd, "कैसे हो", "क्या हाल", "kaise ho", "how are you") ->
+                    speak("मैं एकदम बढ़िया हूँ @NAME@! आप बताओ, क्या हाल है")
+                else -> answerQuestion(cmd)
+            }
+            return true
+        }
         // Fuzzy intent (v3.3): 1-2 words misheard should still work, like
         // Google Assistant. Keyword spotting + ignore garbage/filler words.
         fuzzyIntent(cmd)?.let { return it }
@@ -280,9 +318,7 @@ class CommandProcessor(private val context: Context) {
                 !containsAny(cmd, "youtube", "यूट्यूब") -> {
                 playMusic(cmd); true
             }
-            containsAny(cmd, "call", "कॉल", "काल", "कोल", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ",
-                "phone karo", "फोन करो", "dial", "डायल", "phone lagao", "call karo",
-                "call kar", "बात कराओ", "बात करा") -> {
+            hasExplicitCall(cmd) -> {
                 callContact(extractCallName(cmd), raw.trim()); true
             }
             containsAny(cmd, "खोलो", "open", "kholo", "चालू करो", "khol", "start karo", "launch") -> {
@@ -448,6 +484,44 @@ class CommandProcessor(private val context: Context) {
             (k.length >= 6 && levenshtein(t, k) <= 2) } }
     }
 
+    /** v3.9: call intent ONLY with an explicit call word. No explicit
+     *  word = never call, never ask whom to call. */
+    private fun hasExplicitCall(cmd: String): Boolean {
+        val tokens = cmd.split(" ").filter { it.isNotBlank() }
+        if (tokens.any { it == "कॉल" || it == "call" || it == "डायल" || it == "dial" })
+            return true
+        return containsAny(cmd,
+            "कॉल करो", "कॉल कर", "कॉल लगाओ", "कॉल लगा", "call karo", "call kar",
+            "call lagao", "फोन लगाओ", "फ़ोन लगाओ", "फोन लगा", "फोन करो",
+            "फ़ोन करो", "phone lagao", "phone laga", "phone karo", "phone kar",
+            "डायल करो", "dial karo")
+    }
+
+    /** Question words / GK topics. Checked BEFORE contact matching. */
+    private fun isQuestion(cmd: String): Boolean {
+        if (hasExplicitCall(cmd) && !containsAny(cmd,
+                "प्रधानमंत्री", "मुख्यमंत्री", "राष्ट्रपति", "prime minister",
+                "chief minister", "president")) {
+            // "सतीश को कॉल करो" is a command, not a question, even though
+            // it may contain क्या/कौन as filler. GK topics above still win:
+            // "प्रधानमंत्री कौन है" can never become a call.
+            if (!containsAny(cmd, "कौन है", "कौन हैं", "क्या है", "कब है",
+                    "कहाँ है", "कहां है", "कैसे है", "क्यों है")) return false
+        }
+        return containsAny(cmd,
+            "कौन", "क्या", "कब", "कहाँ", "कहां", "कैसे", "क्यों", "कितना",
+            "कितने", "किसका", "किसकी", "कौन सा", "प्रधानमंत्री", "प्रधान मंत्री",
+            "मुख्यमंत्री", "राष्ट्रपति", "राजधानी", "prime minister",
+            "chief minister", "president", "who is", "what is", "when is",
+            "where is", "why is", "how is", "बताओ", "बता दो", "जानकारी")
+    }
+
+    /** Famous people / GK topics are never contacts. */
+    private fun isFamousName(name: String): Boolean = containsAny(name,
+        "मोदी", "नरेंद्र", "नरेन्द्र", "हेमंत", "सोरेन", "मुर्मू", "द्रौपदी",
+        "प्रधानमंत्री", "मुख्यमंत्री", "राष्ट्रपति", "modi", "hemant", "soren",
+        "murmu", "nitish", "नीतीश", "योगी", "yogi")
+
     /**
      * Best-guess intent when exact phrases may have been misheard.
      * e.g. "Satish Verma को <garbage> call करो" -> call Satish Verma.
@@ -456,11 +530,9 @@ class CommandProcessor(private val context: Context) {
     private fun fuzzyIntent(cmd: String): Boolean? {
         // Vosk often hears कॉल as काल/कोल/कौल, फोन as फॉन. "सतीश के पास
         // कॉल" (even misheard) MUST place the call (Manish, 27 Dec 2026).
-        val callWord = fuzzyHas(cmd, "call", "कॉल", "काल", "कोल", "कौल", "डायल", "dial") ||
-            (fuzzyHas(cmd, "phone", "फोन", "फ़ोन", "फॉन", "mobile", "मोबाइल") &&
-                fuzzyHas(cmd, "करो", "karo", "लगाओ", "lagao", "कर", "लगा", "पास")) ||
-            (containsAny(cmd, "के पास", "ke paas") && fuzzyHas(cmd, "बात", "लगा", "कर")) ||
-            (fuzzyHas(cmd, "बात") && fuzzyHas(cmd, "कराओ", "करा", "करो"))
+        // v3.9: explicit call words ONLY. काल/कोल/कौल (कौन mishears),
+        // के पास, बात करो etc. must NEVER start a call.
+        val callWord = hasExplicitCall(cmd)
         if (callWord) {
             val name = extractCallName(cmd)
             if (name.isNotBlank() && name.split(" ").any { it.length >= 2 }) {
@@ -626,7 +698,17 @@ class CommandProcessor(private val context: Context) {
         if (containsAny(q, "राष्ट्रपति", "president") || fuzzyHas(q, "राष्ट्रपति"))
             return "भारत की राष्ट्रपति द्रौपदी मुर्मू हैं"
         if (containsAny(q, "मुख्यमंत्री", "chief minister") || fuzzyHas(q, "मुख्यमंत्री"))
-            return "झारखंड के मुख्यमंत्री हेमंत सोरेन हैं"
+            return when {
+                containsAny(q, "बिहार", "bihar") -> "बिहार के मुख्यमंत्री नीतीश कुमार हैं"
+                containsAny(q, "उत्तर प्रदेश", "यूपी", "up ") ->
+                    "उत्तर प्रदेश के मुख्यमंत्री योगी आदित्यनाथ हैं"
+                else -> "झारखंड के मुख्यमंत्री हेमंत सोरेन हैं"
+            }
+        if (containsAny(q, "हेमंत सोरेन", "hemant soren"))
+            return "हेमंत सोरेन झारखंड के मुख्यमंत्री हैं"
+        if (containsAny(q, "नरेंद्र मोदी", "नरेन्द्र मोदी", "narendra modi") ||
+            (containsAny(q, "मोदी", "modi") && containsAny(q, "कौन", "who")))
+            return "नरेंद्र मोदी भारत के प्रधानमंत्री हैं"
         if (containsAny(q, "राजधानी", "capital")) return when {
             containsAny(q, "झारखंड", "jharkhand") -> "झारखंड की राजधानी रांची है"
             containsAny(q, "बिहार", "bihar") -> "बिहार की राजधानी पटना है"
@@ -808,7 +890,10 @@ class CommandProcessor(private val context: Context) {
     private fun spotContactName(cmd: String): String? {
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS)
             != PackageManager.PERMISSION_GRANTED) return null
-        val heard = cmd.split(" ").map { normalizeName(it) }.filter { it.length >= 3 }
+        val heard = cmd.split(" ")
+            .filter { !isFamousName(it) && !containsAny(it, "कौन", "क्या", "कब",
+                "कहाँ", "कैसे", "क्यों", "कॉल", "call", "फोन", "phone") }
+            .map { normalizeName(it) }.filter { it.length >= 3 }
         if (heard.isEmpty()) return null
         var best: String? = null; var bestScore = 0
         try {
@@ -834,7 +919,7 @@ class CommandProcessor(private val context: Context) {
                 }
             }
         } catch (e: Exception) {}
-        return if (bestScore >= 28) best else null
+        return if (bestScore >= 38) best else null
     }
 
     /** "सतीश वर्मा को call करो" / "सतीश वर्मा के पास call करो" / "call Satish Verma" -> name */
@@ -854,6 +939,10 @@ class CommandProcessor(private val context: Context) {
     }
 
     private fun callContact(name: String, heard: String) {
+        // v3.9: famous names / GK topics are never treated as contacts.
+        if (isFamousName(name) || isFamousName(heard)) {
+            answerQuestion(heard); return
+        }
         if (name.isBlank()) {
             awaitingReply = true
             speak("किसे call करूँ दोस्त, नाम बोलो"); return
@@ -903,7 +992,7 @@ class CommandProcessor(private val context: Context) {
                 val number = cursor.getString(1) ?: continue
                 if (!seen.add(display.lowercase(Locale.ROOT))) continue
                 val score = nameScore(queryNorm, queryTokens, normalizeName(display))
-                if (score >= 32) scored.add(Triple(display, number, score))
+                if (score >= 40) scored.add(Triple(display, number, score))
             }
         }
         return scored.sortedByDescending { it.third }.take(3)
@@ -914,6 +1003,7 @@ class CommandProcessor(private val context: Context) {
         if (contactNorm.contains(queryNorm) || queryNorm.contains(contactNorm)) return 90
         val contactTokens = contactNorm.split(" ").filter { it.length >= 2 }
         var score = 0
+        var maxBest = 0
         for (qt in queryTokens) {
             var best = 0
             for (ct in contactTokens) {
@@ -927,7 +1017,12 @@ class CommandProcessor(private val context: Context) {
                 })
             }
             score += best
+            if (best > maxBest) maxBest = best
         }
+        // v3.9: at least one token must really match (exact/prefix/1-edit).
+        // Loose first-3-letters matches across many garbage tokens must
+        // never invent a contact (प्रधानमंत्री -> Bahadur Yadav bug).
+        if (maxBest < 30) return 0
         // Bonus when every query token matched something.
         if (queryTokens.all { qt -> contactTokens.any { levenshtein(qt, it) <= 2 || it.startsWith(qt) } })
             score += 10

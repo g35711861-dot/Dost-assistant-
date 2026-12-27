@@ -143,6 +143,7 @@ class AssistantService : Service(), RecognitionListener {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         processor = CommandProcessor(this)
         processor.onSpeechStart = { onSpeechStart() }
         processor.onSpeechFinished = { handler.post { onSpeechFinished() } }
@@ -184,7 +185,16 @@ class AssistantService : Service(), RecognitionListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // v3.9: swiping the app away must not kill wake listening.
+        try {
+            startForegroundService(Intent(this, AssistantService::class.java))
+        } catch (e: Exception) {}
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        isRunning = false
         destroyed = true
         handler.removeCallbacksAndMessages(null)
         cancelGoogleListening()
@@ -198,7 +208,7 @@ class AssistantService : Service(), RecognitionListener {
         try { wakeLock?.release() } catch (e: Exception) {}
         wakeLock = null
         processor.shutdown()
-        setStatus("⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए", notify = false)
+        setStatus("⏹ दोस्त बंद है — app खोलते ही खुद चालू हो जाएगी", notify = false)
         super.onDestroy()
     }
 
@@ -684,8 +694,9 @@ class AssistantService : Service(), RecognitionListener {
         const val ACTION_STATUS = "com.manish.dost.STATUS"
         const val EXTRA_STATUS = "status"
         const val EXTRA_CONTINUOUS = "continuous"
+        @Volatile var isRunning: Boolean = false
         @Volatile var lastStatus: String =
-            "⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए"
+            "🎧 दोस्त खुद चालू हो जाएगी — बस Hey दोस्त बोलिए"
         private const val NOTIFICATION_ID = 1001
         private const val COOLDOWN_MS = 1100L   // silence after TTS ends
         private const val ECHO_GRACE_MS = 700L  // discard buffered echo results

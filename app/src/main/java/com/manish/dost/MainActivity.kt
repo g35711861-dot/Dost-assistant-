@@ -95,7 +95,7 @@ class HudView(context: Context) : View(context) {
         paint.textSize = r * 0.30f
         canvas.drawText("🎙", cx, cy + r * 0.02f, paint)
         paint.textSize = r * 0.11f; paint.color = cyan
-        canvas.drawText(if (active) "सुन रहा हूँ" else "चालू करने को दबाओ", cx, cy + r * 0.24f, paint)
+        canvas.drawText(if (active) "सुन रहा हूँ" else "बंद है", cx, cy + r * 0.24f, paint)
     }
 }
 
@@ -142,7 +142,7 @@ class MainActivity : Activity() {
         layout.addView(label("◈ दोस्त  JARVIS ◈", 30f, cyan).apply {
             typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f
         })
-        layout.addView(label("एक बार चालू करो, फिर दबाना नहीं पड़ेगा — बस बोलो: Hey दोस्त, काम बोलो", 15f,
+        layout.addView(label("दोस्त खुद चालू रहती है — दबाना नहीं पड़ेगा, बस बोलो: Hey दोस्त, काम बोलो", 15f,
             Color.parseColor("#A5F3FC")))
 
         hud = HudView(this).apply {
@@ -231,9 +231,29 @@ class MainActivity : Activity() {
         })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v3.3 • Jarvis HUD • offline Hindi voice", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("दोस्त Assistant v3.9 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
+
+        // v3.9: auto-start on app open — no circle tap needed, ever.
+        // Circle is now only an optional stop/start.
+        running = AssistantService.isRunning
+        hud.active = running
+        if (!running) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED) startAssistant()
+            else requestPermissions()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // Mic granted -> start listening immediately, no tap needed.
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED && !AssistantService.isRunning)
+            startAssistant()
     }
 
     override fun onResume() {
@@ -242,6 +262,8 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(statusReceiver, filter)
         statusView.text = AssistantService.lastStatus
+        running = AssistantService.isRunning
+        hud.active = running
     }
 
     override fun onPause() {
@@ -297,7 +319,7 @@ class MainActivity : Activity() {
     private fun stopAssistant() {
         stopService(Intent(this, AssistantService::class.java))
         running = false; hud.active = false
-        statusView.text = "⏹ दोस्त बंद है — बीच वाले गोले को दबाकर चालू करें"
+        statusView.text = "⏹ दोस्त बंद है — app फिर खोलते ही खुद चालू हो जाएगी"
         toast("दोस्त बंद हो गया")
     }
 }
