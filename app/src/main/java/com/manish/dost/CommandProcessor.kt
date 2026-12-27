@@ -59,6 +59,8 @@ class CommandProcessor(private val context: Context) {
     private val activeUtterances = mutableSetOf<String>()
     private val recentlySpoken = mutableListOf<Pair<Long, String>>()
     private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile private var torchOn = false
+    private var torchCallbackRegistered = false
 
     private val speechAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -258,9 +260,8 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "recent", "रीसेंट", "हाल के app", "हाल के ऐप") -> {
                 navigate("recents"); true
             }
-            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट", "light on", "light off", "light band", "light chalu") -> {
-                val on = !containsAny(cmd, "off", "band", "बंद", "बुझा", "bujh")
-                setTorch(on); true
+            containsAny(cmd, "flashlight", "torch", "टॉर्च", "टार्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट", "light") -> {
+                setTorch(parseOnOff(cmd, torchOn)); true
             }
             containsAny(cmd, "lock", "लॉक", "बंद करो phone", "phone बंद", "फ़ोन बंद", "फोन बंद", "phone band karo", "mobile lock") -> {
                 lockPhone(); true
@@ -443,8 +444,8 @@ class CommandProcessor(private val context: Context) {
             else searchWeb(q, youtube = true)
             return true
         }
-        if (fuzzyHas(cmd, "torch", "टॉर्च", "flashlight", "फ्लैशलाइट")) {
-            setTorch(!containsAny(cmd, "off", "band", "बंद", "बुझा")); return true
+        if (fuzzyHas(cmd, "torch", "टॉर्च", "टार्च", "flashlight", "फ्लैशलाइट", "लाइट", "बत्ती")) {
+            setTorch(parseOnOff(cmd, torchOn)); return true
         }
         if (fuzzyHas(cmd, "back", "बैक") && fuzzyHas(cmd, "करो", "karo", "कर", "जाओ")) {
             navigate("back"); return true
@@ -711,6 +712,14 @@ class CommandProcessor(private val context: Context) {
         else speak("ये काम नहीं हो पाया दोस्त")
     }
 
+    /** On/off from misheard words: बंद/बन्द/ऑफ/बुझा vs चालू/ऑन/जला.
+     *  Neither heard -> toggle current state. */
+    private fun parseOnOff(cmd: String, current: Boolean): Boolean {
+        val off = fuzzyHas(cmd, "बंद", "बन्द", "ऑफ", "औफ", "off", "band", "बुझा", "बुझाओ", "बन")
+        val on = fuzzyHas(cmd, "चालू", "चालु", "ऑन", "on", "chalu", "जला", "जलाओ", "खोलो")
+        return when { off && !on -> false; on && !off -> true; else -> !current }
+    }
+
     private fun setTorch(on: Boolean) {
         try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -719,10 +728,31 @@ class CommandProcessor(private val context: Context) {
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
             if (id == null) { speak("इस phone में flashlight नहीं मिली"); return }
-            cm.setTorchMode(id, on)
-            speak(if (on) "हो गया @NAME@, flashlight चालू कर दी" else "हो गया @NAME@, flashlight बंद कर दी")
+            if (!torchCallbackRegistered) {
+                torchCallbackRegistered = true
+                try {
+                    cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+                        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                            torchOn = enabled
+                        }
+                    }, null)
+                } catch (e: Exception) {}
+            }
+            try {
+                cm.setTorchMode(id, on)
+            } catch (e: Exception) {
+                Thread.sleep(350) // camera busy: one retry
+                cm.setTorchMode(id, on)
+            }
+            val was = torchOn; torchOn = on
+            speak(when {
+                on && was -> "flashlight पहले से चालू है @NAME@"
+                !on && !was -> "flashlight पहले से बंद है @NAME@"
+                on -> "हो गया @NAME@, flashlight चालू कर दी"
+                else -> "हो गया @NAME@, flashlight बंद कर दी"
+            })
         } catch (e: Exception) {
-            speak("Flashlight चालू नहीं हो पाई")
+            speak(if (on) "Flashlight चालू नहीं हो पाई दोस्त" else "Flashlight बंद नहीं हो पाई दोस्त")
         }
     }
 
