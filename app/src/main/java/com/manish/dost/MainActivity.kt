@@ -39,6 +39,11 @@ import kotlin.math.min
 class HudView(context: Context) : View(context) {
     var active = false
         set(v) { field = v; invalidate() }
+    // v5.3 state colours: blue wait / green listening / orange speaking / grey off
+    var stateColor: Int = Color.parseColor("#1D4ED8")
+        set(v) { field = v; invalidate() }
+    var stateText: String = "Hey Jarvis बोलो"
+        set(v) { field = v; invalidate() }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     override fun onMeasure(w: Int, h: Int) {
@@ -50,8 +55,8 @@ class HudView(context: Context) : View(context) {
         super.onDraw(canvas)
         val cx = width / 2f; val cy = height / 2f
         val r = min(width, height) / 2f - 12f
-        val cyan = Color.parseColor("#22D3EE")
-        val blue = Color.parseColor("#0EA5E9")
+        val cyan = stateColor
+        val blue = stateColor
         val dim = Color.parseColor("#164E63")
 
         // Glow halo
@@ -116,7 +121,7 @@ class HudView(context: Context) : View(context) {
         paint.style = Paint.Style.FILL; paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER; paint.typeface = Typeface.DEFAULT_BOLD
         paint.textSize = r * 0.11f; paint.color = cyan
-        canvas.drawText(if (active) "सुन रहा हूँ" else "बंद है", cx, cy + r*0.40f, paint)
+        canvas.drawText(stateText, cx, cy + r*0.40f, paint)
     }
 }
 
@@ -149,7 +154,26 @@ class MainActivity : Activity() {
             }
             i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let {
                 statusView.text = it; running = AssistantService.isRunning
-                hud.active = true; refreshAlwaysOnPanel()
+                hud.active = true
+                when {
+                    it.startsWith("🟢") -> {
+                        hud.stateColor = Color.parseColor("#22C55E")
+                        hud.stateText = "अब बोलो, सुन रहा हूँ"
+                    }
+                    it.startsWith("🟠") -> {
+                        hud.stateColor = Color.parseColor("#EA580C")
+                        hud.stateText = "बोल रहा हूँ"
+                    }
+                    it.startsWith("⏹") -> {
+                        hud.stateColor = Color.parseColor("#6B7280")
+                        hud.stateText = "बंद है"
+                    }
+                    else -> {
+                        hud.stateColor = Color.parseColor("#1D4ED8")
+                        hud.stateText = "Hey Jarvis बोलो"
+                    }
+                }
+                refreshAlwaysOnPanel()
             }
         }
     }

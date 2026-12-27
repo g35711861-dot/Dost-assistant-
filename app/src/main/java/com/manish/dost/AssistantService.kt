@@ -15,7 +15,11 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.ToneGenerator
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
@@ -71,6 +75,7 @@ class AssistantService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var destroyed = false
     @Volatile private var conversationMode = false
+    @Volatile private var conversationUntil = 0L // green state >=20 s
     @Volatile private var ttsActive = false
     @Volatile private var ignoreUntil = 0L
     @Volatile private var busy = false // transcribing / executing one task
@@ -114,17 +119,43 @@ class AssistantService : Service() {
             busy = false
             overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
                 else DostOverlay.State.CALM
+            if (conversationMode &&
+                System.currentTimeMillis() > conversationUntil)
+                conversationMode = false
+            overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
+                else DostOverlay.State.CALM
             setStatus(if (conversationMode)
-                "🎧 JARVIS सुन रहा है — काम बोलो, Hey Jarvis ज़रूरी नहीं"
-                else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+                "🟢 अब बोलो, सुन रहा हूँ"
+                else "🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
         }
     }
     private val speechWatchdog: Runnable = Runnable {
         if (!destroyed && ttsActive) onSpeechFinished()
     }
 
+    /** Wake heard: one soft tone + vibration, NO spoken prompt. */
+    private fun wakeSignal() {
+        conversationMode = true
+        conversationUntil = System.currentTimeMillis() + 20000
+        overlay?.state = DostOverlay.State.LISTENING
+        setStatus("🟢 अब बोलो, सुन रहा हूँ")
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 130)
+            handler.postDelayed({ try { tg.release() } catch (e: Exception) {} }, 400)
+        } catch (e: Exception) {}
+        try {
+            val vib = getSystemService(Vibrator::class.java)
+            if (Build.VERSION.SDK_INT >= 26)
+                vib?.vibrate(VibrationEffect.createOneShot(70,
+                    VibrationEffect.DEFAULT_AMPLITUDE))
+            else @Suppress("DEPRECATION") vib?.vibrate(70)
+        } catch (e: Exception) {}
+    }
+
     private fun onSpeechStart() {
         overlay?.state = DostOverlay.State.SPEAKING
+        setStatus("🟠 बोल रहा हूँ — चुप रहो बोलो तो रुकूँगा")
         ttsActive = true
         ignoreUntil = Long.MAX_VALUE / 2
         handler.removeCallbacks(resumeRunnable)
@@ -358,7 +389,7 @@ class AssistantService : Service() {
         }
         if (intent?.action == ACTION_PAUSE) {
             conversationMode = false
-            setStatus("😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+            setStatus("🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
             overlay?.state = DostOverlay.State.CALM
             return START_STICKY
         }
@@ -387,9 +418,7 @@ class AssistantService : Service() {
             return START_STICKY
         }
         if (intent?.action == ACTION_WAKE) {
-            conversationMode = true
-            if (model != null && !ttsActive && !processor.isSpeaking)
-                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            wakeSignal()
             ensureListening()
             return START_STICKY
         }
@@ -533,8 +562,8 @@ class AssistantService : Service() {
                 handler.post {
                     overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
                         else DostOverlay.State.CALM
-                    setStatus(if (conversationMode) "🎧 JARVIS सुन रहा है — काम बोलो"
-                        else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+                    setStatus(if (conversationMode) "🟢 अब बोलो, सुन रहा हूँ"
+                        else "🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
                 }
                 val buffer = ByteArray(3200) // 100 ms of 16 kHz PCM16
                 val utterance = ByteArrayOutputStream()
@@ -703,6 +732,7 @@ class AssistantService : Service() {
                     // ---- Normal listening ----
                     if (voice) {
                         silenceChunks = 0; lastVoiceAt = now
+                        if (conversationMode) conversationUntil = now + 20000
                         if (utterance.size() == 0) {
                             for (pre in preRoll) utterance.write(pre)
                         }
@@ -731,11 +761,9 @@ class AssistantService : Service() {
                             if (afterWake(bestPartial) != null) {
                                 wakeSeenAt = now
                                 if (!conversationMode) {
-                                    conversationMode = true
-                                    handler.post {
-                                        overlay?.state = DostOverlay.State.LISTENING
-                                        setStatus("🎧 JARVIS जाग गया — काम बोलो (सुना: $bestPartial)")
-                                    }
+                                    handler.post { wakeSignal() }
+                                } else {
+                                    conversationUntil = now + 20000
                                 }
                             }
                         }
@@ -1006,7 +1034,7 @@ class AssistantService : Service() {
         if (commandText == null || isInterrupt(commandText)) {
             conversationMode = false
             overlay?.state = DostOverlay.State.CALM
-            setStatus("🤫 ठीक है, चुप हो गया — “Hey Jarvis” बोलोगे तो फिर सुनूँगा")
+            setStatus("🔵 चुप हो गया — Hey Jarvis बोलो, फिर सुनूँगा")
         } else {
             conversationMode = true
             overlay?.state = DostOverlay.State.LISTENING
@@ -1033,10 +1061,8 @@ class AssistantService : Service() {
                 handleCommandText(rest, text, audio, wakeInAudio = true)
             }
             rest != null -> {
-                // Code word only: now listen actively for the command.
-                conversationMode = true
-                overlay?.state = DostOverlay.State.LISTENING
-                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+                // Code word only: tone+vibration, green 20 s for command.
+                wakeSignal()
             }
             conversationMode || processor.awaitingReply -> {
                 handleCommandText(text.lowercase(Locale.ROOT), text, audio,
@@ -1149,12 +1175,11 @@ class AssistantService : Service() {
             // Voice stop: silence + quiet pause; wake word resumes.
             processor.stopSpeaking(); busy = false; conversationMode = false
             overlay?.state = DostOverlay.State.CALM
-            setStatus("🤫 ठीक है, चुप हो गया — “Hey Jarvis” बोलोगे तो फिर सुनूँगा")
+            setStatus("🔵 चुप हो गया — Hey Jarvis बोलो, फिर सुनूँगा")
             return
         }
         if (command.isBlank()) {
-            conversationMode = true
-            processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            wakeSignal()
             return
         }
         if (isStopListening(command)) {
@@ -1173,9 +1198,13 @@ class AssistantService : Service() {
         val handled = try { processor.handle(command) }
             catch (t: Throwable) { processor.speak("ये काम नहीं हो पाया दोस्त"); true }
         if (!handled) {
-            // Short retry prompt, once only, no examples.
+            // Short retry line only; green state remains for retry
+            // WITHOUT saying the wake word again.
+            conversationMode = true
+            conversationUntil = System.currentTimeMillis() + 20000
+            overlay?.state = DostOverlay.State.LISTENING
             processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
-            setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
+            setStatus("🟢 समझ नहीं आया — फिर से बोलो, सुन रहा हूँ (सुना था: “$heardFull”)")
         } else if (!processor.isSpeaking && !processor.isAnswering) {
             processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
         }
@@ -1193,20 +1222,37 @@ class AssistantService : Service() {
         } catch (e: Exception) {}
     }
 
+    /** v5.3 forgiving: clear direct commands/questions act even
+     *  WITHOUT the wake word — wake is optional, not a gate Manish
+     *  can fail. Background chatter without clear intent stays quiet. */
     private fun isClearCommand(text: String): Boolean {
         val t = text.lowercase(Locale.ROOT)
-        val device = listOf("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "लाइट", "बत्ती")
-            .any { t.contains(it) } &&
-            listOf("on", "off", "ऑन", "ऑफ", "चालू", "बंद", "बन्द", "जला", "बुझा")
-                .any { t.contains(it) }
-        val openApp = listOf("खोलो", "open", "खोल").any { t.contains(it) } &&
-            listOf("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "facebook", "फेसबुक",
-                "instagram", "इंस्टाग्राम", "camera", "कैमरा", "gallery", "गैलरी")
-                .any { t.contains(it) }
-        val nav = t == "back करो" || t == "बैक करो" || t == "home जाओ" || t == "होम जाओ"
-        val news = listOf("खबर सुनाओ", "खबर बताओ", "news सुनाओ", "न्यूज़ सुनाओ")
-            .any { t.contains(it) }
-        return device || openApp || nav || news
+        fun has(vararg w: String) = w.any { t.contains(it) }
+        val device = has("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "लाइट", "बत्ती") &&
+            has("on", "off", "ऑन", "ऑफ", "चालू", "बंद", "बन्द", "जला", "बुझा")
+        val openApp = has("खोलो", "open", "खोल", "चलाओ", "play") &&
+            has("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "facebook", "फेसबुक",
+                "instagram", "इंस्टाग्राम", "camera", "कैमरा", "gallery", "गैलरी",
+                "गाना", "song", "music", "browser", "chrome")
+        val nav = has("back करो", "बैक करो", "home जाओ", "होम जाओ", "पीछे जाओ")
+        val news = has("खबर", "news", "न्यूज़", "मौसम", "weather") &&
+            has("सुनाओ", "बताओ", "क्या", "कैसा")
+        val maths = has("into", "गुणा", "जोड़", "घटा", "भाग", "plus", "minus",
+            "multiply", "divide", "वर्गमूल", "पहाड़ा") ||
+            (has("कितना होता", "कितने होते") &&
+                t.any { it.isDigit() } || has("दो into", "तीन into"))
+        val question = has("प्रधानमंत्री", "मुख्यमंत्री", "राष्ट्रपति", "राजधानी",
+            "prime minister", "chief minister") ||
+            (has("कौन है", "कौन हैं", "क्या है", "कब है", "कहाँ है", "कैसे है") &&
+                has("भारत", "झारखंड", "गिरिडीह", "दिल्ली", "रांची", "india"))
+        val alarm = has("alarm", "अलार्म", "timer", "टाइमर", "reminder") &&
+            has("लगाओ", "set", "हटा", "बंद", "चालू", "मिनट", "बजे")
+        val call = has("कॉल करो", "call करो", "फोन लगाओ", "कॉल लगाओ", "phone लगाओ")
+        val search = has("search करो", "खोजो", "google पर", "गूगल पर")
+        val help = has("क्या क्या कर सकते", "क्या-क्या कर सकते", "क्या कर सकते हो")
+        val timeDate = has("कितने बजे", "समय क्या", "तारीख क्या", "आज कौन सा दिन")
+        return device || openApp || nav || news || maths || question ||
+            alarm || call || search || help || timeDate
     }
 
     private fun isLowRiskExact(text: String): Boolean {

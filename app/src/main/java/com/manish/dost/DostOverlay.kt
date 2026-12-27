@@ -135,13 +135,15 @@ class DostOverlay(private val context: Context) {
             val cx = width / 2f; val cy = height / 2f
             val r = min(width, height) / 2f - 4f
             val (core, ring) = when (state) {
-                // CALM: before wake word / silence — dim, no glow pulse.
+                // v5.3 unmistakable states (Manish): BLUE dim = code
+                // word ka wait; GREEN bright = ab sun raha hai;
+                // ORANGE = bol raha hai; GREY = band hai.
                 State.CALM ->
-                    Color.parseColor("#164E63") to Color.parseColor("#155E75")
+                    Color.parseColor("#1D4ED8") to Color.parseColor("#1E40AF")
                 State.LISTENING ->
-                    Color.parseColor("#F59E0B") to Color.parseColor("#22C55E")
+                    Color.parseColor("#4ADE80") to Color.parseColor("#22C55E")
                 State.SPEAKING ->
-                    Color.parseColor("#38BDF8") to Color.parseColor("#2563EB")
+                    Color.parseColor("#FB923C") to Color.parseColor("#EA580C")
                 State.OFF ->
                     Color.parseColor("#6B7280") to Color.parseColor("#374151")
             }
