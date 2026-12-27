@@ -90,13 +90,29 @@ class HudView(context: Context) : View(context) {
         paint.style = Paint.Style.STROKE; paint.strokeWidth = 4f; paint.color = cyan
         canvas.drawCircle(cx, cy, r * 0.42f, paint)
 
+        // Robot head (Manish's design): helmet, glowing eyes, jaw lines.
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = 5f; paint.color = cyan
+        val head = RectF(cx - r*0.26f, cy - r*0.34f, cx + r*0.26f, cy + r*0.30f)
+        canvas.drawRoundRect(head, r*0.18f, r*0.18f, paint)
+        paint.strokeWidth = 3f
+        canvas.drawArc(RectF(cx-r*0.34f, cy-r*0.42f, cx+r*0.34f, cy+r*0.30f), 180f, 180f, false, paint)
+        // ears
+        paint.style = Paint.Style.FILL; paint.color = blue
+        canvas.drawRoundRect(RectF(cx-r*0.34f, cy-r*0.10f, cx-r*0.26f, cy+r*0.10f), 8f, 8f, paint)
+        canvas.drawRoundRect(RectF(cx+r*0.26f, cy-r*0.10f, cx+r*0.34f, cy+r*0.10f), 8f, 8f, paint)
+        // glowing eyes
+        paint.color = if (active) Color.parseColor("#A5F3FC") else cyan
+        canvas.drawRoundRect(RectF(cx-r*0.19f, cy-r*0.10f, cx-r*0.05f, cy-r*0.03f), 10f, 10f, paint)
+        canvas.drawRoundRect(RectF(cx+r*0.05f, cy-r*0.10f, cx+r*0.19f, cy-r*0.03f), 10f, 10f, paint)
+        // nose + mouth lines
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = 3f; paint.color = cyan
+        canvas.drawLine(cx, cy-r*0.02f, cx-r*0.03f, cy+r*0.10f, paint)
+        canvas.drawLine(cx-r*0.10f, cy+r*0.18f, cx+r*0.10f, cy+r*0.18f, paint)
+        canvas.drawLine(cx-r*0.07f, cy+r*0.24f, cx+r*0.07f, cy+r*0.24f, paint)
         paint.style = Paint.Style.FILL; paint.color = Color.WHITE
         paint.textAlign = Paint.Align.CENTER; paint.typeface = Typeface.DEFAULT_BOLD
-        paint.textSize = r * 0.30f
-        paint.textSize = r * 0.16f
-        canvas.drawText("JARVIS", cx, cy + r * 0.02f, paint)
         paint.textSize = r * 0.11f; paint.color = cyan
-        canvas.drawText(if (active) "सुन रहा हूँ" else "चालू हो रहा है", cx, cy + r * 0.24f, paint)
+        canvas.drawText(if (active) "सुन रहा हूँ" else "बंद है", cx, cy + r*0.40f, paint)
     }
 }
 
@@ -172,10 +188,10 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL; setBackgroundColor(bg)
         }
 
-        layout.addView(label("◈ JARVIS ◈", 30f, cyan).apply {
+        layout.addView(label("JARVIS AI", 32f, Color.WHITE).apply {
             typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f
         })
-        layout.addView(label("JARVIS हमेशा चालू रहता है — screen बंद पर भी Hey Jarvis बोलो, सुन लेगा। गोल button दबाना ज़रूरी नहीं", 15f,
+        layout.addView(label("Your Personal AI Assistant", 15f,
             Color.parseColor("#A5F3FC")))
 
         hud = HudView(this).apply {
@@ -189,6 +205,39 @@ class MainActivity : Activity() {
             }
         }
         layout.addView(hud)
+        layout.addView(label("मैं आपकी क्या मदद कर सकता हूँ?", 19f, Color.WHITE).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#082F49")); cornerRadius = 60f
+                setStroke(3, cyan)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(30, 4, 30, 6) }
+        })
+        layout.addView(label("〰〰〰  🎤  〰〰〰", 20f, cyan))
+        layout.addView(label("Hey Jarvis\nया टाइप करके पूछें…", 15f,
+            Color.parseColor("#A5F3FC")))
+        // Quick tiles like the design: YouTube / WhatsApp / Browser / गाना
+        val tiles = GridLayout(this).apply { columnCount = 4 }
+        for ((name, cmd) in listOf(
+                "▶\nYouTube\nखोलो" to "youtube खोलो",
+                "💬\nWhatsApp\nखोलो" to "whatsapp खोलो",
+                "🌐\nBrowser\nखोलो" to "browser खोलो",
+                "🎵\nगाना\nचलाओ" to "music चलाओ")) {
+            tiles.addView(Button(this).apply {
+                text = name; textSize = 14f; setTextColor(Color.WHITE)
+                background = panelBg(); isAllCaps = false
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = 0; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(6, 6, 6, 6)
+                }
+                setOnClickListener {
+                    if (processor == null) processor = CommandProcessor(this@MainActivity)
+                    statusView.text = "▶ $cmd"; processor?.handle(cmd)
+                }
+            })
+        }
+        layout.addView(tiles)
 
         statusView = label(AssistantService.lastStatus, 18f, Color.parseColor("#E0F2FE")).apply {
             background = panelBg()
@@ -268,6 +317,51 @@ class MainActivity : Activity() {
                 if (content.visibility == View.GONE) View.VISIBLE else View.GONE
         })
         layout.addView(content)
+        // Bottom nav like the design: Home / Tasks / Memory / Settings.
+        val nav = GridLayout(this).apply { columnCount = 4 }
+        for ((name, screen) in listOf(
+                "🏠\nHome" to "home", "▦\nTasks" to "tasks",
+                "◷\nMemory" to "memory", "⚙️\nSettings" to "settings")) {
+            nav.addView(Button(this).apply {
+                text = name; textSize = 14f; setTextColor(cyan)
+                background = panelBg(); isAllCaps = false
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = 0; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(4, 10, 4, 4)
+                }
+                setOnClickListener {
+                    when (screen) {
+                        "home" -> { content.visibility = View.GONE
+                            statusView.text = AssistantService.lastStatus }
+                        "tasks" -> { content.visibility = View.VISIBLE
+                            statusView.text = "▦ Tasks — क्या करना चाहते हैं? नीचे चुनो या बोलो" }
+                        "memory" -> { content.visibility = View.VISIBLE
+                            statusView.text = "◷ Memory — नीचे Task history में आपकी गतिविधियाँ हैं" }
+                        else -> { content.visibility = View.VISIBLE
+                            statusView.text = "⚙️ Settings — नीचे Voice, Permission और AI चाबी के option हैं" }
+                    }
+                }
+            })
+        }
+        layout.addView(nav)
+        // Tasks screen cards (design screen 2) at top of the panel.
+        content.addView(label("क्या करना चाहते हैं?", 19f, Color.WHITE))
+        for ((title, sub, cmd) in listOf(
+                Triple("🪪 PAN Card के लिए आवेदन करो", "मैं खुद वेबसाइट खोलकर मदद करूँगा", "PAN card आवेदन करो"),
+                Triple("🏛 सरकारी योजना की जानकारी", "पूरी जानकारी और आवेदन", "सरकारी योजना की जानकारी बताओ"),
+                Triple("▶ YouTube पर गाना चलाओ", "जिस गाने का नाम बताइए", "youtube पर गाना चलाओ"),
+                Triple("💬 WhatsApp में मैसेज भेजो", "किसे और क्या लिखना है बताएं", "whatsapp खोलो"),
+                Triple("🔎 Google पर कुछ खोजो", "जो भी सर्च करना है बताएं", "google पर खोजो"),
+                Triple("📞 कॉल लगाओ", "किसे कॉल करना है बताएं", "कॉल लगाओ"),
+                Triple("⬇ नया ऐप डाउनलोड करो", "प्ले स्टोर से डाउनलोड करूँगा", "play store खोलो"),
+                Triple("••• और भी बहुत कुछ…", "बस बोलिए, मैं कर दूँगा", "आप क्या क्या कर सकते हैं"))) {
+            content.addView(hudButton("$title\n$sub  ›") {
+                if (processor == null) processor = CommandProcessor(this@MainActivity)
+                statusView.text = "▶ $cmd"; saveTaskHistory(cmd)
+                processor?.handle(cmd)
+            })
+        }
+        content.addView(label("⚙️ Settings • ◷ Memory • कार्य प्रगति — नीचे", 15f, cyan))
 
         // Command chips — tap runs the command directly.
         val chips = GridLayout(this).apply { columnCount = 3 }
