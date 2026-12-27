@@ -184,7 +184,7 @@ class CommandProcessor(private val context: Context) {
         synchronized(activeUtterances) { activeUtterances.add(id) }
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.85f) // v5.3: slightly lower = less self-echo
         }
         val result = tts?.speak(text, TextToSpeech.QUEUE_ADD, params, id)
         if (result == TextToSpeech.ERROR) utteranceFinished(id)

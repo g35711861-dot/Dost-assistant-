@@ -19,7 +19,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.media.AudioManager
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -120,6 +124,8 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var alwaysOnView: TextView
     private lateinit var micView: TextView
+    private lateinit var heardView: TextView
+    private var tapRecognizer: SpeechRecognizer? = null
     private lateinit var hud: HudView
     private var running = false
     private var processor: CommandProcessor? = null
@@ -135,7 +141,10 @@ class MainActivity : Activity() {
                     i.getStringExtra(AssistantService.EXTRA_SOURCE) ?: "",
                     i.getStringExtra(AssistantService.EXTRA_ERROR) ?: "",
                     i.getBooleanExtra(AssistantService.EXTRA_MODEL, false),
-                    i.getStringExtra(AssistantService.EXTRA_REPLY) ?: "")
+                    i.getStringExtra(AssistantService.EXTRA_REPLY) ?: "",
+                    i.getBooleanExtra(AssistantService.EXTRA_EN_MODEL, false),
+                    i.getIntExtra(AssistantService.EXTRA_FRAMES, 0),
+                    i.getStringExtra(AssistantService.EXTRA_RECOGNIZER) ?: "")
                 return
             }
             i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let {
@@ -148,14 +157,25 @@ class MainActivity : Activity() {
     private fun refreshMicPanel(level: Int, rms: Int, heard: String,
                                 wakeState: String, source: String,
                                 error: String, model: Boolean,
-                                reply: String = "") {
+                                reply: String = "",
+                                enModel: Boolean = false,
+                                frames: Int = 0,
+                                recognizer: String = "") {
+        if (::heardView.isInitialized && heard.isNotBlank())
+            heardView.text = "👂 सुना: $heard"
         if (!::micView.isInitialized) return
         val bars = "█".repeat((level / 5).coerceIn(0, 20)) +
             "░".repeat(20 - (level / 5).coerceIn(0, 20))
+        val perm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         micView.text = "🎤 Mic level: $bars $level% (RMS $rms)\n" +
             "👂 आखिरी सुना: ${heard.ifBlank { "अभी कुछ नहीं" }}\n" +
             "💤 हालत: ${wakeState.ifBlank { "—" }} • Mic mode: ${source.ifBlank { "—" }}\n" +
-            (if (model) "✅ Voice model तैयार है" else "⏳ Voice model तैयार हो रहा है") +
+            (if (model) "✅ Hindi model तैयार" else "⏳ Hindi model तैयार हो रहा है") +
+            (if (enModel) " • ✅ English model तैयार" else " • ⏳ English model तैयार हो रहा है") +
+            "\n📡 Service: ${if (AssistantService.isRunning) "चालू" else "बंद"} • Mic frames: $frames/sec" +
+            " • Permission: ${if (perm) "✅" else "❌"}" +
+            (if (recognizer.isNotBlank()) "\n$recognizer" else "") +
             "\n💬 आखिरी जवाब: ${reply.ifBlank { CommandProcessor.lastReplyText.ifBlank { "अभी कोई जवाब नहीं" } }}" +
             (if (error.isNotBlank()) "\n⚠️ $error" else "")
     }
@@ -263,6 +283,28 @@ class MainActivity : Activity() {
             ).apply { setMargins(0, 0, 0, 10) }
         }
         layout.addView(micView)
+        heardView = label("👂 सुना: अभी कुछ नहीं — Hey Jarvis बोलो", 20f,
+            Color.parseColor("#A5F3FC")).apply {
+            background = panelBg()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 10) }
+        }
+        layout.addView(heardView)
+        // v5.3 reliable fallback: Google tap-to-talk (hi-IN + en-IN).
+        layout.addView(Button(this).apply {
+            text = "🎤 बोलकर काम दो (दबाओ और बोलो)"; textSize = 19f
+            setTextColor(Color.WHITE); isAllCaps = false
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0369A1")); cornerRadius = 28f
+                setStroke(3, cyan)
+            }
+            setPadding(20, 30, 20, 30)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 6, 0, 6) }
+            setOnClickListener { startTapToTalk() }
+        })
         layout.addView(hudButton("🎤 आवाज़ test करो (दबाकर 5 second बोलो)") {
             try {
                 startService(Intent(this, AssistantService::class.java)
@@ -631,7 +673,7 @@ class MainActivity : Activity() {
         })
         content.addView(hudButton("▶ JARVIS चालू करो (हमेशा सुनेगा)") { startAssistant() })
         content.addView(hudButton("⏸ शांत करो (Hey Jarvis बोलने पर फिर जागेगा)") { pauseAssistant() })
-        content.addView(label("JARVIS v5.2 • आवाज़ सुनना सुधार • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
+        content.addView(label("JARVIS v5.3 • Hindi+English सुनना • echo बंद • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
@@ -699,6 +741,89 @@ class MainActivity : Activity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    /** v5.3 tap-to-talk fallback: Android/Google SpeechRecognizer
+     *  hi-IN + en-IN, partial text shown live, beep muted. Final text
+     *  goes to the service command path (same as wake commands). */
+    private fun startTapToTalk() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED) {
+            toast("पहले mic permission दो"); requestPermissions(); return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            toast("Phone में Google voice recognition नहीं है — Hey Jarvis बोलो")
+            return
+        }
+        try { tapRecognizer?.destroy() } catch (e: Exception) {}
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        fun muteBeep(mute: Boolean) {
+            try {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE, 0)
+            } catch (e: Exception) {}
+        }
+        val rec = SpeechRecognizer.createSpeechRecognizer(this)
+        tapRecognizer = rec
+        rec.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                statusView.text = "🎤 बोलो — मैं सुन रहा हूँ…"
+                heardView.text = "👂 सुना: …"
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { muteBeep(false) }
+            override fun onError(error: Int) {
+                muteBeep(false)
+                statusView.text = "🎤 आवाज़ नहीं आई (error $error) — फिर दबाकर बोलो, या Hey Jarvis बोलो"
+            }
+            override fun onResults(results: Bundle?) {
+                muteBeep(false)
+                val texts = results?.getStringArrayList(
+                    SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+                val best = texts.firstOrNull()?.trim().orEmpty()
+                if (best.isBlank()) {
+                    statusView.text = "🎤 कुछ सुनाई नहीं दिया — फिर दबाकर बोलो"
+                    return
+                }
+                heardView.text = "👂 सुना: $best"
+                AssistantService.setListeningEnabled(this@MainActivity, true)
+                try {
+                    startForegroundService(Intent(this@MainActivity,
+                        AssistantService::class.java)
+                        .setAction(AssistantService.ACTION_COMMAND)
+                        .putExtra(AssistantService.EXTRA_COMMAND, best))
+                } catch (e: Exception) {
+                    if (processor == null) processor = CommandProcessor(this@MainActivity)
+                    processor?.handle(best.lowercase())
+                }
+                statusView.text = "▶ काम: $best"
+            }
+            override fun onPartialResults(partialResults: Bundle?) {
+                val texts = partialResults?.getStringArrayList(
+                    SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+                texts.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
+                    heardView.text = "👂 सुना: $it"
+                }
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra("android.speech.extra.ADDITIONAL_LANGUAGES",
+                arrayOf("en-IN", "en-US"))
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+        }
+        muteBeep(true)
+        try { rec.startListening(intent) }
+        catch (e: Exception) {
+            muteBeep(false)
+            toast("Voice recognition शुरू नहीं हुआ — Hey Jarvis बोलो")
+        }
+    }
 
     private fun requestPermissions() {
         val perms = mutableListOf(

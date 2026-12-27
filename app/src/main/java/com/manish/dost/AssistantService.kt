@@ -16,6 +16,9 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -60,6 +63,10 @@ import kotlin.math.sqrt
  */
 class AssistantService : Service() {
     private var model: Model? = null
+    @Volatile private var modelEn: Model? = null
+    @Volatile private var modelEnLoading = false
+    @Volatile private var lastPartialAt = 0L
+    @Volatile private var lastFrameAt = 0L
     private lateinit var processor: CommandProcessor
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var destroyed = false
@@ -138,6 +145,10 @@ class AssistantService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        // v5.3 state recovery: never inherit stuck paused/stopped/
+        // speaking/busy state across an update or restart.
+        conversationMode = false; busy = false; ttsActive = false
+        ignoreUntil = 0L; lastHeard = ""; micError = ""
         migrateAlwaysOn(this)
         scheduleKeeper(this)
         processor = CommandProcessor(this)
@@ -171,6 +182,42 @@ class AssistantService : Service() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED) setStatus("⏳ JARVIS तैयार हो रहा है…")
         loadModel()
+        loadEnModel()
+    }
+
+    /** v5.3: English model for wake "Hey Jarvis" + English commands,
+     *  fed from the same mic stream as the Hindi recognizer. */
+    private fun loadEnModel(attempt: Int = 0) {
+        if (destroyed || modelEn != null || modelEnLoading) return
+        modelEnLoading = true
+        StorageService.unpack(this, "model-en", "model-en-unpacked",
+            { unpacked: Model ->
+                modelEnLoading = false; modelEn = unpacked; enModelReady = true
+                setStatus(lastStatus)
+            },
+            { exception: IOException ->
+                modelEnLoading = false
+                if (attempt == 0) {
+                    try { File(filesDir, "model-en-unpacked").deleteRecursively() }
+                    catch (e: Exception) {}
+                    handler.postDelayed({ loadEnModel(1) }, 500)
+                } else Thread {
+                    try {
+                        val dest = File(filesDir, "model-en-copy")
+                        if (!File(dest, "am/final.mdl").exists()) {
+                            dest.deleteRecursively(); dest.mkdirs()
+                            copyAssetDir("model-en", dest)
+                        }
+                        val m = Model(dest.absolutePath)
+                        handler.post { modelEn = m; enModelReady = true }
+                    } catch (e: Exception) {
+                        handler.post {
+                            micError = "English voice model: ${e.message} (Hindi से सुनना चालू है)"
+                            handler.postDelayed({ loadEnModel(0) }, 15000)
+                        }
+                    }
+                }.start()
+            })
     }
 
     private fun loadModel(attempt: Int = 0) {
@@ -196,7 +243,7 @@ class AssistantService : Service() {
                                 copyAssetDir("model-hi", dest)
                             }
                             val m = Model(dest.absolutePath)
-                            handler.post { model = m; if (!destroyed) startAudioStream(greet = false) }
+                            handler.post { model = m; modelReady = true; if (!destroyed) startAudioStream(greet = false) }
                         } catch (e: Exception) {
                             handler.post {
                                 micError = "Voice model: ${e.message}"
@@ -243,6 +290,7 @@ class AssistantService : Service() {
         if (destroyed) return
         try { if (wakeLock?.isHeld != true) wakeLock?.acquire() } catch (e: Exception) {}
         overlay?.show()
+        if (modelEn == null) loadEnModel()
         when {
             model == null -> loadModel()
             audioThread == null || audioThread?.isAlive != true -> startAudioStream(greet = false)
@@ -259,18 +307,18 @@ class AssistantService : Service() {
             audioThread == null || audioThread?.isAlive != true -> startAudioStream(greet = false)
             // Stream produced no audio for 3+ min: mic may have been
             // reclaimed by the phone. Restart the ONE stream quietly.
-            lastAudioAt > 0 && now - lastAudioAt > 60000 && !ttsActive -> {
+            lastAudioAt > 0 && now - lastAudioAt > 10000 && !ttsActive -> {
                 streamGeneration++; audioThread?.interrupt(); audioThread = null
                 startAudioStream(greet = false)
             }
             // Screen-off mic muted by OEM: frames arrive but all zero.
             // Switch audio source once and restart the ONE stream.
-            lastEnergyAt > 0 && now - lastEnergyAt > 45000 && !ttsActive -> {
+            lastEnergyAt > 0 && now - lastEnergyAt > 30000 && !ttsActive -> {
                 // v5.2: rotate source sooner (45 s of dead silence):
                 // VOICE_RECOGNITION -> MIC -> CAMCORDER -> back.
                 audioSource = nextAudioSource(audioSource)
                 lastEnergyAt = now
-                micError = "Mic से आवाज़ नहीं आ रही थी — दूसरा mic mode (${sourceName(audioSource)}) चालू किया"
+                micError = "Mic से आवाज़ नहीं आ रही — दूसरा mic mode (${sourceName(audioSource)}) चालू किया। फिर भी न सुने तो app एक बार खोलो, battery restriction हटाओ"
                 setStatus("⚠️ $micError")
                 streamGeneration++; audioThread?.interrupt(); audioThread = null
                 startAudioStream(greet = false)
@@ -322,6 +370,22 @@ class AssistantService : Service() {
             handler.postDelayed({ finishMicTest() }, 5200)
             return START_STICKY
         }
+        if (intent?.action == ACTION_COMMAND) {
+            // Tap-to-talk (Google recognizer) / typed command from app:
+            // reliable fallback that always reaches the processor.
+            val cmd = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
+            if (cmd.isNotBlank()) {
+                conversationMode = true
+                lastHeard = cmd; broadcastLevel()
+                val rest = afterWake(cmd)
+                handleCommandText(
+                    if (rest != null && rest.length >= 3) rest
+                    else cmd.lowercase(Locale.ROOT), cmd, ByteArray(0),
+                    wakeInAudio = rest != null)
+            }
+            ensureListening()
+            return START_STICKY
+        }
         if (intent?.action == ACTION_WAKE) {
             conversationMode = true
             if (model != null && !ttsActive && !processor.isSpeaking)
@@ -350,6 +414,7 @@ class AssistantService : Service() {
         handler.removeCallbacksAndMessages(null)
         audioThread?.interrupt(); audioThread = null
         try { model?.close() } catch (e: Exception) {}
+        try { modelEn?.close() } catch (e: Exception) {}
         try { wakeLock?.release() } catch (e: Exception) {}
         wakeLock = null
         try { unlockReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) {}
@@ -397,12 +462,27 @@ class AssistantService : Service() {
      * indicator never cycles. VAD (RMS energy) only changes the overlay
      * glow; silence stays quiet. Vosk endpointing gives utterances.
      */
+    /**
+     * v5.3 THE one continuous stream, strongest hearing:
+     * - ONE AudioRecord, frames fed to BOTH Hindi and English Vosk
+     *   recognizers. NO VAD gating: recognizers get every frame, so
+     *   speech can never be gated out. VAD only drives utterance
+     *   capture + overlay glow.
+     * - AcousticEchoCanceler + NoiseSuppressor + hardware AGC on the
+     *   record session when the phone offers them.
+     * - While JARVIS speaks, ONLY strict interrupt words
+     *   (चुप रहो/रुक जाओ/stop) are acted on; every other recognized
+     *   text is discarded, and echo-overlap text is always dropped.
+     *   His voice wins; JARVIS's own voice never becomes a command.
+     * - Auto-calibration of the noise floor in the first 2 seconds.
+     */
     private fun startAudioStream(greet: Boolean) {
         val m = model ?: return
         if (audioThread?.isAlive == true) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED) {
             micError = "Mic permission नहीं है"
+            recognizerState = "⚠️ Mic permission नहीं है"
             setStatus("⚠️ Mic permission नहीं है — app में button 1 से permission दो")
             overlay?.state = DostOverlay.State.OFF
             return
@@ -410,16 +490,19 @@ class AssistantService : Service() {
         val generation = ++streamGeneration
         val thread = Thread {
             var record: AudioRecord? = null
-            var recognizer: Recognizer? = null
+            var recHi: Recognizer? = null
+            var recEn: Recognizer? = null
+            var aec: AcousticEchoCanceler? = null
+            var ns: NoiseSuppressor? = null
+            var hwAgc: AutomaticGainControl? = null
             try {
-                recognizer = Recognizer(m, 16000.0f)
+                recHi = Recognizer(m, 16000.0f)
                 val minBuf = AudioRecord.getMinBufferSize(16000,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 record = AudioRecord(audioSource,
                     16000, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, 6400))
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, 12800))
                 if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    // v5.2: try the next mic mode instead of staying deaf.
                     audioSource = nextAudioSource(audioSource)
                     micError = "Mic mode बदला: ${sourceName(audioSource)}"
                     handler.post {
@@ -428,29 +511,73 @@ class AssistantService : Service() {
                     }
                     return@Thread
                 }
-                micSourceName = sourceName(audioSource); micError = "" 
+                micSourceName = sourceName(audioSource); micError = ""
                 record.startRecording()
+                // Hardware echo/noise suppression on this session.
+                try {
+                    val sid = record.audioSessionId
+                    if (AcousticEchoCanceler.isAvailable())
+                        aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
+                    if (NoiseSuppressor.isAvailable())
+                        ns = NoiseSuppressor.create(sid)?.apply { enabled = true }
+                    if (AutomaticGainControl.isAvailable())
+                        hwAgc = AutomaticGainControl.create(sid)?.apply { enabled = true }
+                } catch (e: Exception) {}
+                recognizerState = "🎧 Hindi" +
+                    (if (modelEn != null) "+English" else "") +
+                    " recognizer चालू" +
+                    (if (aec != null) " • echo-canceler ON" else "")
                 lastAudioAt = System.currentTimeMillis()
                 lastEnergyAt = lastAudioAt
+                lastFrameAt = lastAudioAt
                 handler.post {
                     overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
                         else DostOverlay.State.CALM
                     setStatus(if (conversationMode) "🎧 JARVIS सुन रहा है — काम बोलो"
                         else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
-                    // Quiet until wake word: no greeting speech.
                 }
                 val buffer = ByteArray(3200) // 100 ms of 16 kHz PCM16
                 val utterance = ByteArrayOutputStream()
-                // v5.2 pre-roll: last 0.8 s always kept so the first
-                // words ("Hey Jarvis…") are never clipped.
                 val preRoll = ArrayDeque<ByteArray>()
-                var noiseFloor = 120.0
+                val prefs = getSharedPreferences("jarvis_always_on", Context.MODE_PRIVATE)
+                var noiseFloor = prefs.getInt("calibrated_floor", 120)
+                    .toDouble().coerceIn(50.0, 300.0)
+                calibratedFloor = noiseFloor.toInt()
+                // Auto-calibration: first 2 s measure ambient floor.
+                val calibUntil = System.currentTimeMillis() + 2000
+                val calibSamples = mutableListOf<Double>()
+                var calibrated = false
                 var silenceChunks = 0
                 var readErrors = 0
                 var peakSmooth = 1000.0
                 var lastLevelBroadcast = 0L
                 var lastVoiceAt = 0L
-                var flushedSilence = false
+                var wakeSeenAt = 0L
+                var pendingHi = ""
+                var pendingEn = ""
+                var wasDiscarding = false
+                var frameCount = 0
+                var frameWindowStart = System.currentTimeMillis()
+                var frameWindowCount = 0
+
+                fun partialOf(rec: Recognizer?): String = try {
+                    if (rec == null) ""
+                    else JSONObject(rec.partialResult).optString("partial").trim()
+                } catch (e: Exception) { "" }
+                fun resultOf(rec: Recognizer?): String = try {
+                    if (rec == null) ""
+                    else JSONObject(rec.result).optString("text").trim()
+                } catch (e: Exception) { "" }
+                fun finalOf(rec: Recognizer?): String = try {
+                    if (rec == null) ""
+                    else JSONObject(rec.finalResult).optString("text").trim()
+                } catch (e: Exception) { "" }
+                fun resetBoth() {
+                    try { recHi?.reset() } catch (e: Exception) {}
+                    try { recEn?.reset() } catch (e: Exception) {}
+                    pendingHi = ""; pendingEn = ""
+                }
+
                 while (!destroyed && generation == streamGeneration &&
                     !Thread.currentThread().isInterrupted) {
                     val read = record.read(buffer, 0, buffer.size)
@@ -468,32 +595,57 @@ class AssistantService : Service() {
                         Thread.sleep(20); continue
                     }
                     readErrors = 0
-                    lastAudioAt = System.currentTimeMillis()
+                    val now0 = System.currentTimeMillis()
+                    lastAudioAt = now0; lastFrameAt = now0
+                    frameCount++; frameWindowCount++
+                    if (now0 - frameWindowStart >= 1000) {
+                        framesPerSec = frameWindowCount
+                        frameWindowCount = 0; frameWindowStart = now0
+                    }
                     val rms = rmsOf(buffer, read)
-                    if (rms > 3.0) lastEnergyAt = System.currentTimeMillis()
+                    if (rms > 3.0) lastEnergyAt = now0
                     micRms = rms
                     micLevel = (rms / 40.0).toInt().coerceIn(0, 100)
-                    if (System.currentTimeMillis() < micTestUntil) {
+                    if (now0 < micTestUntil) {
                         if (rms > micTestMaxRms) micTestMaxRms = rms
                         micTestSumRms += rms; micTestChunks++
                     }
-                    if (System.currentTimeMillis() - lastLevelBroadcast > 400) {
-                        lastLevelBroadcast = System.currentTimeMillis()
+                    if (!calibrated) {
+                        if (now0 < calibUntil) calibSamples.add(rms)
+                        else {
+                            calibrated = true
+                            if (calibSamples.isNotEmpty()) {
+                                val sorted = calibSamples.sorted()
+                                val median = sorted[sorted.size / 2]
+                                noiseFloor = (median * 1.3).coerceIn(50.0, 300.0)
+                                calibratedFloor = noiseFloor.toInt()
+                                try {
+                                    prefs.edit().putInt("calibrated_floor",
+                                        calibratedFloor).apply()
+                                } catch (e: Exception) {}
+                                handler.post {
+                                    setStatus("🎚️ Mic calibration हो गया — शोर level $calibratedFloor, अब “Hey Jarvis” बोलो")
+                                }
+                            }
+                        }
+                    }
+                    if (now0 - lastLevelBroadcast > 400) {
+                        lastLevelBroadcast = now0
                         broadcastLevel()
                     }
-                    // v5.2 AGC: weak/distant voice is amplified before
-                    // Vosk/Gemini (cap 10x, silence left alone).
+                    // Gentle software gain for recognizers only (cap
+                    // 3.5x; v5.2 10x amplified noise and deafened Vosk).
+                    // Utterance capture keeps the ORIGINAL audio.
                     val peak = peakOf(buffer, read)
                     peakSmooth = maxOf(peak, peakSmooth * 0.92)
-                    val gain = if (rms < 50.0) 1.0
-                        else (12000.0 / maxOf(peakSmooth, 1.0)).coerceIn(1.0, 10.0)
-                    val chunk = if (gain > 1.05) amplified(buffer, read, gain)
+                    val gain = if (rms < 60.0 || rms > 2500.0) 1.0
+                        else (9000.0 / maxOf(peakSmooth, 1.0)).coerceIn(1.0, 3.5)
+                    val chunkRec = if (gain > 1.05) amplified(buffer, read, gain)
                         else buffer.copyOf(read)
-                    // Adaptive noise floor: fast down, very slow up so
-                    // normal voice is never swallowed (v5.2: 450 -> 180).
+                    val chunkRaw = buffer.copyOf(read)
                     if (rms < noiseFloor) noiseFloor = noiseFloor * 0.90 + rms * 0.10
                     else noiseFloor = noiseFloor * 0.995 + rms * 0.005
-                    val voice = rms > maxOf(noiseFloor * 1.6, 180.0)
+                    val voice = rms > maxOf(noiseFloor * 1.5, 130.0)
                     if (voice != speakingNow) {
                         speakingNow = voice
                         handler.post {
@@ -504,124 +656,136 @@ class AssistantService : Service() {
                             }
                         }
                     }
+                    // English recognizer joins as soon as its model loads.
+                    if (recEn == null && modelEn != null) {
+                        try {
+                            recEn = Recognizer(modelEn, 16000.0f)
+                            recognizerState = "🎧 Hindi+English recognizer चालू" +
+                                (if (aec != null) " • echo-canceler ON" else "")
+                        } catch (e: Exception) {}
+                    }
+                    // NO VAD GATING: both recognizers get every frame.
+                    val epHi = try { recHi?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
+                        catch (e: Exception) { false }
+                    val epEn = try { recEn?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
+                        catch (e: Exception) { false }
                     val now = System.currentTimeMillis()
+
+                    // ---- While JARVIS speaks: strict interrupt only ----
                     if (ttsActive || processor.isSpeaking) {
-                        // v5.2 BARGE-IN: mic stays live while JARVIS
-                        // speaks. "चुप रहो" (or a fresh non-echo command)
-                        // stops the reply instantly. Own TTS echo is
-                        // filtered by isEcho + interrupt-phrase checks.
-                        if (voice) utterance.write(chunk)
-                        val ep = try { recognizer.acceptWaveForm(chunk, chunk.size) }
-                            catch (e: Exception) { false }
-                        if (!ep) {
-                            try {
-                                val partial = JSONObject(recognizer.partialResult)
-                                    .optString("partial").trim()
-                                if (partial.isNotBlank() && isInterrupt(partial) &&
-                                    !processor.isEcho(partial)) {
-                                    val a = utterance.toByteArray(); utterance.reset()
-                                    try { recognizer.reset() } catch (e: Exception) {}
-                                    handler.post { interruptSpeech(partial, a, null) }
-                                } else if (partial.isNotBlank() &&
-                                    afterWake(partial)?.let { it.length >= 3 } == true &&
-                                    !processor.isEcho(partial)) {
-                                    val a = utterance.toByteArray(); utterance.reset()
-                                    try { recognizer.reset() } catch (e: Exception) {}
-                                    handler.post { interruptSpeech(partial, a, partial) }
-                                }
-                            } catch (e: Exception) {}
-                        } else {
-                            val ftext = try {
-                                JSONObject(recognizer.result).optString("text").trim()
-                            } catch (e: Exception) { "" }
-                            val a = utterance.toByteArray(); utterance.reset()
-                            if (ftext.isNotBlank() && !processor.isEcho(ftext) &&
-                                (isInterrupt(ftext) || afterWake(ftext) != null ||
-                                    (conversationMode && ftext.length >= 4))) {
-                                handler.post { interruptSpeech(ftext, a, ftext) }
-                            }
+                        wasDiscarding = true
+                        val texts = mutableListOf<String>()
+                        if (epHi) texts.add(resultOf(recHi)) else texts.add(partialOf(recHi))
+                        if (recEn != null) {
+                            if (epEn) texts.add(resultOf(recEn)) else texts.add(partialOf(recEn))
+                        }
+                        val hit = texts.firstOrNull {
+                            it.isNotBlank() && isStrictInterrupt(it) && !isEchoStrong(it)
+                        }
+                        if (hit != null) {
+                            resetBoth(); utterance.reset()
+                            handler.post { interruptSpeech(hit, ByteArray(0), null) }
                         }
                         continue
                     }
+                    // ---- Cooldown / busy: feed but discard results ----
                     if (now < ignoreUntil || busy) {
+                        wasDiscarding = true
+                        if (epHi) resultOf(recHi)
+                        if (epEn) resultOf(recEn)
                         utterance.reset(); silenceChunks = 0
-                        try { recognizer.reset() } catch (e: Exception) {}
                         continue
                     }
+                    if (wasDiscarding) {
+                        wasDiscarding = false
+                        resetBoth(); utterance.reset()
+                    }
+                    // ---- Normal listening ----
                     if (voice) {
-                        silenceChunks = 0; lastVoiceAt = System.currentTimeMillis()
-                        flushedSilence = false
+                        silenceChunks = 0; lastVoiceAt = now
                         if (utterance.size() == 0) {
                             for (pre in preRoll) utterance.write(pre)
                         }
-                        utterance.write(chunk)
+                        utterance.write(chunkRaw)
                     } else {
                         silenceChunks++
-                        // Keep a little trailing audio, cap memory (30 s).
-                        if (utterance.size() in 1..960000) utterance.write(chunk)
+                        if (utterance.size() in 1..960000) utterance.write(chunkRaw)
                     }
-                    preRoll.addLast(chunk)
-                    while (preRoll.size > 8) preRoll.removeFirst()
-                    val endpoint = try {
-                        recognizer.acceptWaveForm(chunk, chunk.size)
-                    } catch (e: Exception) { false }
-                    if (!endpoint) {
-                        // Partial: wake word caught mid-sentence -> wake
-                        // NOW (not only at endpoint), show live heard text.
-                        try {
-                            val partial = JSONObject(recognizer.partialResult)
-                                .optString("partial").trim()
-                            if (partial.isNotBlank()) {
-                                lastHeard = partial; broadcastLevel()
+                    preRoll.addLast(chunkRaw)
+                    while (preRoll.size > 12) preRoll.removeFirst() // 1.2 s
+
+                    if (epHi) pendingHi = resultOf(recHi)
+                    if (epEn) pendingEn = resultOf(recEn)
+                    if (!epHi || !epEn) {
+                        val pHi = if (epHi) pendingHi else partialOf(recHi)
+                        val pEn = if (recEn == null) ""
+                            else if (epEn) pendingEn else partialOf(recEn)
+                        val bestPartial = listOf(pHi, pEn)
+                            .filter { it.isNotBlank() && !isEchoStrong(it) }
+                            .maxByOrNull { scoreText(it) } ?: ""
+                        if (bestPartial.isNotBlank()) {
+                            lastPartialAt = now
+                            if (bestPartial != lastHeard) {
+                                lastHeard = bestPartial; broadcastLevel()
                             }
-                            if (partial.length >= 3 && afterWake(partial) != null &&
-                                !conversationMode) {
-                                conversationMode = true
-                                handler.post {
-                                    overlay?.state = DostOverlay.State.LISTENING
-                                    setStatus("🎧 JARVIS जाग गया — काम बोलो (सुना: $partial)")
+                            if (afterWake(bestPartial) != null) {
+                                wakeSeenAt = now
+                                if (!conversationMode) {
+                                    conversationMode = true
+                                    handler.post {
+                                        overlay?.state = DostOverlay.State.LISTENING
+                                        setStatus("🎧 JARVIS जाग गया — काम बोलो (सुना: $bestPartial)")
+                                    }
                                 }
                             }
-                        } catch (e: Exception) {}
-                        // v5.2: Vosk endpoint कभी न आए तो 2 s चुप्पी पर
-                        // खुद utterance खत्म करके command चलाओ.
-                        if (!flushedSilence && lastVoiceAt > 0 &&
-                            System.currentTimeMillis() - lastVoiceAt > 2000 &&
-                            utterance.size() > 16000) {
-                            flushedSilence = true
-                            val ftext = try {
-                                JSONObject(recognizer.finalResult)
-                                    .optString("text").trim()
-                            } catch (e: Exception) { "" }
-                            val faudio = utterance.toByteArray()
-                            utterance.reset(); silenceChunks = 0
-                            if (ftext.isNotBlank()) {
-                                lastHeard = ftext
-                                handler.post { onUtterance(ftext, faudio) }
+                        }
+                    }
+                    val bothDone = epHi && (recEn == null || epEn)
+                    val silenceDone = silenceChunks >= 7 && lastVoiceAt > 0 &&
+                        now - lastVoiceAt > 700 &&
+                        (pendingHi.isNotBlank() || pendingEn.isNotBlank() ||
+                            utterance.size() > 16000)
+                    if (bothDone || silenceDone) {
+                        if (pendingHi.isBlank()) pendingHi = finalOf(recHi)
+                        if (pendingEn.isBlank() && recEn != null)
+                            pendingEn = finalOf(recEn)
+                        val candidates = listOf(pendingHi, pendingEn)
+                            .filter { it.isNotBlank() && !isEchoStrong(it) }
+                        val text = candidates.maxByOrNull { scoreText(it) } ?: ""
+                        val audio = utterance.toByteArray()
+                        utterance.reset(); silenceChunks = 0
+                        resetBoth()
+                        lastVoiceAt = 0L
+                        if (text.isNotBlank()) {
+                            lastHeard = text; broadcastLevel()
+                            handler.post { onUtterance(text, audio) }
+                        } else if (audio.size > 32000 &&
+                            (conversationMode || now - wakeSeenAt < 15000) &&
+                            geminiKey() != null) {
+                            // Recognizers heard nothing usable but voice
+                            // was captured: Gemini transcription decides.
+                            handler.post {
+                                if (!destroyed && !busy && !processor.isSpeaking)
+                                    handleCommandText("", "", audio, false)
                             }
                         }
-                        continue
-                    }
-                    val text = try {
-                        JSONObject(recognizer.result).optString("text").trim()
-                    } catch (e: Exception) { "" }
-                    val audio = utterance.toByteArray()
-                    utterance.reset(); silenceChunks = 0
-                    if (text.isNotBlank()) {
-                        lastHeard = text; broadcastLevel()
-                        handler.post { onUtterance(text, audio) }
                     }
                 }
             } catch (e: Exception) {
                 if (!destroyed) handler.post {
+                    recognizerState = "⚠️ सुनने में दिक्कत: ${e.message}"
                     setStatus("⚠️ सुनने में दिक्कत (${e.message}) — खुद फिर चालू कर रहा हूँ")
                     overlay?.state = DostOverlay.State.OFF
                     handler.postDelayed({ ensureListening() }, 3000)
                 }
             } finally {
+                try { aec?.release() } catch (e: Exception) {}
+                try { ns?.release() } catch (e: Exception) {}
+                try { hwAgc?.release() } catch (e: Exception) {}
                 try { record?.stop() } catch (e: Exception) {}
                 try { record?.release() } catch (e: Exception) {}
-                try { recognizer?.close() } catch (e: Exception) {}
+                try { recHi?.close() } catch (e: Exception) {}
+                try { recEn?.close() } catch (e: Exception) {}
                 if (audioThread === Thread.currentThread()) audioThread = null
             }
         }
@@ -677,6 +841,9 @@ class AssistantService : Service() {
                 .putExtra(EXTRA_SOURCE, micSourceName)
                 .putExtra(EXTRA_ERROR, micError)
                 .putExtra(EXTRA_MODEL, modelReady)
+                .putExtra(EXTRA_EN_MODEL, enModelReady)
+                .putExtra(EXTRA_FRAMES, framesPerSec)
+                .putExtra(EXTRA_RECOGNIZER, recognizerState)
                 .putExtra(EXTRA_REPLY, CommandProcessor.lastReplyText))
         } catch (e: Exception) {}
     }
@@ -782,6 +949,53 @@ class AssistantService : Service() {
         return cmd
     }
 
+    /** v5.3 strict interrupt: ONLY these words, short utterance,
+     *  during TTS. Everything else heard while JARVIS speaks is
+     *  discarded, so its own voice can never become a command. */
+    fun isStrictInterrupt(command: String): Boolean {
+        val t = command.lowercase(Locale.ROOT).trim()
+            .trim(',', '।', '.', '!', '?')
+        val tokens = t.split(" ").filter { it.isNotBlank() }
+        if (tokens.size > 4) return false
+        if (listOf("phone", "फ़ोन", "फोन", "flashlight", "टॉर्च", "लाइट",
+                "music", "गाना", "alarm", "youtube", "whatsapp")
+                .any { t.contains(it) }) return false
+        return listOf("चुप रहो", "चुप करो", "चुप हो जाओ", "रुक जाओ",
+            "रुक जा", "शांत हो जाओ", "stop", "chup raho", "ruk jao")
+            .any { t == it || t.startsWith("$it ") || t.endsWith(" $it") } ||
+            (tokens.size <= 2 && tokens.any { it == "चुप" || it == "रुको" })
+    }
+
+    /** v5.3 echo filter: recognized text overlapping the currently /
+     *  recently spoken reply is JARVIS hearing itself — discard. */
+    fun isEchoStrong(heard: String): Boolean {
+        if (processor.isEcho(heard)) return true
+        val spoken = CommandProcessor.lastReplyText
+        if (spoken.isBlank()) return false
+        fun toks(x: String) = x.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+            .split(" ").map { it.trim() }.filter { it.length >= 2 }
+        val h = toks(heard); if (h.size < 2) return false
+        val sp = toks(spoken).toSet(); if (sp.isEmpty()) return false
+        val overlap = h.count { it in sp }
+        val recent = System.currentTimeMillis() - processor.lastSpeechEndedAt < 8000
+        return (processor.isSpeaking || recent) &&
+            overlap >= 2 && overlap.toDouble() / h.size >= 0.5
+    }
+
+    /** Score a transcript: wake/app/command words win. */
+    private fun scoreText(t: String): Int {
+        if (t.isBlank()) return -1
+        val l = t.lowercase(Locale.ROOT)
+        var sc = minOf(t.length, 40)
+        if (afterWake(t) != null) sc += 60
+        if (listOf("whatsapp", "youtube", "व्हाट्सएप", "यूट्यूब", "flashlight",
+                "टॉर्च", "alarm", "अलार्म", "call", "कॉल", "खोलो", "open",
+                "बंद", "चालू", "खबर", "news", "गाना", "song", "search",
+                "खोजो", "बताओ", "कौन", "क्या").any { l.contains(it) }) sc += 30
+        return sc
+    }
+
     /** Barge-in: stop reply NOW, then quiet (interrupt word) or take
      *  the new command in conversation mode. */
     private fun interruptSpeech(heard: String, audio: ByteArray, commandText: String?) {
@@ -808,6 +1022,7 @@ class AssistantService : Service() {
     /** One finished utterance from the continuous stream. */
     private fun onUtterance(text: String, audio: ByteArray) {
         if (destroyed || ttsActive || processor.isSpeaking || busy) return
+        if (isEchoStrong(text)) return // own voice never becomes a command
         val now = System.currentTimeMillis()
         if (now < ignoreUntil) return
         if (now - processor.lastSpeechEndedAt < 3000 && processor.isEcho(text)) return
@@ -1048,6 +1263,11 @@ class AssistantService : Service() {
         const val ACTION_START = "com.manish.dost.START"
         const val ACTION_SPEAK_TEST = "com.manish.dost.SPEAK_TEST"
         const val ACTION_LEVEL = "com.manish.dost.LEVEL"
+        const val ACTION_COMMAND = "com.manish.dost.COMMAND"
+        const val EXTRA_COMMAND = "command"
+        const val EXTRA_EN_MODEL = "en_model"
+        const val EXTRA_FRAMES = "frames"
+        const val EXTRA_RECOGNIZER = "recognizer"
         const val EXTRA_STATUS = "status"
         const val EXTRA_LEVEL = "level"
         const val EXTRA_RMS = "rms"
@@ -1064,6 +1284,10 @@ class AssistantService : Service() {
         @Volatile var micSourceName: String = "VOICE_RECOGNITION"
         @Volatile var micError: String = ""
         @Volatile var modelReady: Boolean = false
+        @Volatile var enModelReady: Boolean = false
+        @Volatile var framesPerSec: Int = 0
+        @Volatile var recognizerState: String = "तैयार हो रहा है"
+        @Volatile var calibratedFloor: Int = 0
         const val EXTRA_CONTINUOUS = "continuous"
         @Volatile var isRunning: Boolean = false
         @Volatile var lastStatus: String =
@@ -1081,7 +1305,14 @@ class AssistantService : Service() {
                 val p = alwaysOnPrefs(context)
                 if (!p.getBoolean("migrated_v51", false)) {
                     p.edit().putBoolean("listening_enabled", true)
-                        .putBoolean("migrated_v51", true).apply()
+                        .putBoolean("migrated_v51", true)
+                    .putBoolean("migrated_v53", true).apply()
+                }
+                // v5.3: force ON once — a v5.2 stop tap must not leave
+                // JARVIS deaf after the update.
+                if (!p.getBoolean("migrated_v53", false)) {
+                    p.edit().putBoolean("listening_enabled", true)
+                        .putBoolean("migrated_v53", true).apply()
                 }
             } catch (e: Exception) {}
         }
@@ -1090,7 +1321,8 @@ class AssistantService : Service() {
             try {
                 alwaysOnPrefs(context).edit()
                     .putBoolean("listening_enabled", enabled)
-                    .putBoolean("migrated_v51", true).apply()
+                    .putBoolean("migrated_v51", true)
+                    .putBoolean("migrated_v53", true).apply()
             } catch (e: Exception) {}
         }
 

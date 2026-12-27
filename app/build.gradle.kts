@@ -50,6 +50,37 @@ val downloadVoskModel by tasks.registering {
 }
 tasks.named("preBuild") { dependsOn(downloadVoskModel) }
 
+// v5.3: English model too — "Hey Jarvis" + English app names are heard
+// by a dedicated English recognizer fed from the SAME mic stream.
+val voskEnModelDir = file("src/main/assets/model-en")
+val downloadVoskEnModel by tasks.registering {
+    outputs.dir(voskEnModelDir)
+    doLast {
+        if (File(voskEnModelDir, "am/final.mdl").exists()) return@doLast
+        val zipFile = layout.buildDirectory.file("vosk-model-small-en-us-0.15.zip").get().asFile
+        zipFile.parentFile.mkdirs()
+        if (!zipFile.exists() || zipFile.length() < 30_000_000) {
+            println("Downloading Vosk English model...")
+            URL("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip")
+                .openStream().use { input ->
+                    zipFile.outputStream().use { output -> input.copyTo(output) }
+                }
+        }
+        voskEnModelDir.mkdirs()
+        copy {
+            from(zipTree(zipFile)) {
+                eachFile { path = path.substringAfter("/", path) }
+                includeEmptyDirs = false
+            }
+            into(voskEnModelDir)
+        }
+        File(voskEnModelDir, "uuid").writeText("vosk-model-small-en-us-0.15")
+        println("Vosk English model ready: ${voskEnModelDir.walkTopDown().count { it.isFile }} files")
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadVoskEnModel) }
+
+
 android {
     namespace = "com.manish.dost"
     compileSdk = 34
@@ -58,8 +89,8 @@ android {
         applicationId = "com.manish.dost"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "5.2"
+        versionCode = 21
+        versionName = "5.3"
         // Vosk ships native libs for these ABIs; keep APK lean.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
