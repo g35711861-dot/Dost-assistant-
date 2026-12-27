@@ -12,9 +12,13 @@ import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.app.SearchManager
 import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Bundle
 import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.provider.Settings
@@ -28,6 +32,29 @@ class CommandProcessor(private val context: Context) {
     private var ttsReady = false
     private val pendingSpeech = mutableListOf<String>()
 
+    // --- Self-echo protection (v3.2) ---
+    // Service pauses the recognizer in onSpeechStart, which speak() fires
+    // synchronously BEFORE any audio comes out, and resumes only after
+    // onSpeechFinished (real UtteranceProgressListener done/error for ALL
+    // queued utterances) plus a cooldown in the service. No fixed timers.
+    var onSpeechStart: (() -> Unit)? = null
+    var onSpeechFinished: (() -> Unit)? = null
+    @Volatile var isSpeaking = false
+        private set
+    @Volatile var lastSpeechEndedAt = 0L
+        private set
+    /** True when दोस्त asked a question and Manish's next sentence is the answer. */
+    @Volatile var awaitingReply = false
+    private var utteranceCounter = 0
+    private val activeUtterances = mutableSetOf<String>()
+    private val recentlySpoken = mutableListOf<Pair<Long, String>>()
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val speechAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -40,24 +67,125 @@ class CommandProcessor(private val context: Context) {
                     }
                 }
                 tts?.setSpeechRate(1.05f)
+                try { tts?.setAudioAttributes(speechAttributes) } catch (e: Exception) {}
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) = utteranceFinished(utteranceId)
+                    @Deprecated("deprecated") override fun onError(utteranceId: String?) =
+                        utteranceFinished(utteranceId)
+                    override fun onError(utteranceId: String?, errorCode: Int) =
+                        utteranceFinished(utteranceId)
+                })
                 ttsReady = true
                 val queued = pendingSpeech.toList(); pendingSpeech.clear()
-                queued.forEach { speak(it) }
+                queued.forEach { enqueueSpeech(it) }
+                if (queued.isEmpty() && activeUtterances.isEmpty() && isSpeaking) {
+                    // speak() was called before init but nothing queued (edge).
+                    isSpeaking = false; lastSpeechEndedAt = System.currentTimeMillis()
+                    onSpeechFinished?.invoke()
+                }
+            } else {
+                // TTS failed: never leave the recognizer paused forever.
+                isSpeaking = false; lastSpeechEndedAt = System.currentTimeMillis()
+                onSpeechFinished?.invoke()
             }
         }
     }
 
-    fun speak(text: String) {
-        if (!ttsReady) { pendingSpeech.add(text); return }
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dost")
+    private fun requestAudioFocus() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(speechAttributes)
+                .setWillPauseWhenDucked(false)
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req)
+        } catch (e: Exception) {}
     }
 
+    private fun abandonAudioFocus() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        } catch (e: Exception) {}
+        audioFocusRequest = null
+    }
+
+    private fun utteranceFinished(utteranceId: String?) {
+        synchronized(activeUtterances) {
+            if (utteranceId != null) activeUtterances.remove(utteranceId)
+            if (activeUtterances.isNotEmpty()) return
+        }
+        isSpeaking = false
+        lastSpeechEndedAt = System.currentTimeMillis()
+        abandonAudioFocus()
+        onSpeechFinished?.invoke()
+    }
+
+    private fun enqueueSpeech(text: String) {
+        val id = "dost-${++utteranceCounter}"
+        synchronized(activeUtterances) { activeUtterances.add(id) }
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+        }
+        val result = tts?.speak(text, TextToSpeech.QUEUE_ADD, params, id)
+        if (result == TextToSpeech.ERROR) utteranceFinished(id)
+    }
+
+    fun speak(text: String) {
+        val now = System.currentTimeMillis()
+        synchronized(recentlySpoken) {
+            recentlySpoken.add(now to text)
+            recentlySpoken.removeAll { now - it.first > 20000 }
+        }
+        if (!isSpeaking) {
+            isSpeaking = true
+            requestAudioFocus()
+            // Hard-pause the recognizer BEFORE audio starts (synchronous).
+            try { onSpeechStart?.invoke() } catch (e: Exception) {}
+        }
+        if (!ttsReady) { pendingSpeech.add(text); return }
+        enqueueSpeech(text)
+    }
+
+    /**
+     * True if [heard] looks like दोस्त's own recent speech picked up by the mic.
+     * Only applied by the service during speech / right after it ends, so a
+     * genuine answer repeating a name (e.g. "सतीश वर्मा") a moment later,
+     * after the cooldown, is still accepted.
+     */
+    fun isEcho(heard: String): Boolean {
+        val heardTokens = echoTokens(heard)
+        // <3 tokens is likely Manish's short answer (e.g. "सतीश वर्मा"),
+        // not an echo fragment; speech/cooldown discarding covers the rest.
+        if (heardTokens.size < 3) return false
+        val now = System.currentTimeMillis()
+        val recent = synchronized(recentlySpoken) {
+            recentlySpoken.filter { now - it.first < 20000 }.map { it.second }
+        }
+        for (spoken in recent) {
+            val spokenTokens = echoTokens(spoken).toSet()
+            if (spokenTokens.isEmpty()) continue
+            val overlap = heardTokens.count { it in spokenTokens }
+            if (overlap >= 2 && overlap.toDouble() / heardTokens.size >= 0.5) return true
+        }
+        return false
+    }
+
+    private fun echoTokens(text: String): List<String> =
+        text.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+            .split(" ").map { it.trim() }.filter { it.length >= 2 }
+
     fun shutdown() {
+        abandonAudioFocus()
         tts?.stop(); tts?.shutdown()
     }
 
     /** Returns true if the text was understood as a command. */
     fun handle(raw: String): Boolean {
+        awaitingReply = false // this sentence consumes any pending question
         val text = raw.lowercase(Locale.ROOT).trim()
         var cmd = text
         for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त", "दोस्तो", "दोस्त", "dosto", "dost"))
@@ -286,6 +414,7 @@ class CommandProcessor(private val context: Context) {
 
     private fun callContact(name: String, heard: String) {
         if (name.isBlank()) {
+            awaitingReply = true
             speak("किसे call करूँ, नाम बोलिए। जैसे, सतीश वर्मा को call करो"); return
         }
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
@@ -297,9 +426,13 @@ class CommandProcessor(private val context: Context) {
             matches.isEmpty() ->
                 speak("मनीष, मैंने सुना, $heard । लेकिन contacts में $name नाम नहीं मिला, इसलिए call नहीं कर पाया। " +
                     "नाम contacts में जैसा save है, वैसा बोलकर फिर कोशिश कीजिए")
-            matches.size > 1 && matches[0].third - matches[1].third < 15 ->
+            matches.size > 1 && matches[0].third - matches[1].third < 15 -> {
+                // Question flow: wait for Manish's answer AFTER speech+cooldown,
+                // never treat दोस्त's own question as the answer (v3.2).
+                awaitingReply = true
                 speak("contacts में ${matches[0].first} और ${matches[1].first} दोनों मिले। " +
                     "किसे call करूँ, पूरा नाम बोलिए")
+            }
             else -> {
                 val (foundName, number, _) = matches[0]
                 speak("ठीक है मनीष, $foundName को call कर रहा हूँ")
@@ -647,6 +780,7 @@ class CommandProcessor(private val context: Context) {
         val number = findContactNumber(name)
         if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
         pendingSms = number to message
+        awaitingReply = true
         speak("$name को ये message भेजूँ? $message । भेजने के लिए बोलो, Hey दोस्त हाँ भेजो")
     }
 

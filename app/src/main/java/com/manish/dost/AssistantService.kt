@@ -28,6 +28,15 @@ import java.util.Locale
  * — or the exact reason for failure — is spoken back in Hindi.
  * While दोस्त itself is speaking, recognition is paused so it does not hear
  * its own voice, then resumed. Works offline; no internet needed to listen.
+ *
+ * v3.2 self-echo fix: the old code resumed recognition on a FIXED timer
+ * (2–4.5s) that often expired while TTS was still speaking a long reply
+ * (e.g. "contacts में … दोनों मिले, किसे call करूँ"), so दोस्त heard its own
+ * voice as a new command and looped. Now the recognizer is hard-paused
+ * synchronously BEFORE TTS audio starts, stays paused until the real
+ * UtteranceProgressListener reports every utterance done/error, plus a
+ * 1.1s cooldown; results arriving during speech/cooldown and text matching
+ * recently spoken TTS are discarded as echo.
  */
 class AssistantService : Service(), RecognitionListener {
     private var model: Model? = null
@@ -37,19 +46,62 @@ class AssistantService : Service(), RecognitionListener {
     private var destroyed = false
     private var awaitingCommandUntil = 0L
     @Volatile private var busyUntil = 0L  // one task at a time
+    @Volatile private var ttsActive = false
+    @Volatile private var ignoreResultsUntil = 0L // speech + cooldown + grace
+    private var awaitingAfterSpeech = false // wake-only: next sentence = command
     private var lastCommandText = ""
     private var lastCommandAt = 0L
     private val resumeRunnable = Runnable {
-        if (!destroyed) {
-            try { speechService?.setPause(false) } catch (e: Exception) {}
+        if (destroyed || processor.isSpeaking) return@Runnable
+        try { speechService?.setPause(false) } catch (e: Exception) {}
+        busyUntil = 0L
+        val now = System.currentTimeMillis()
+        if (awaitingAfterSpeech || processor.awaitingReply) {
+            // Question was asked: Manish's NEXT sentence (after cooldown) is
+            // the command/answer — दोस्त's own question can never be it.
+            awaitingAfterSpeech = false
+            awaitingCommandUntil = now + 12000
+            setStatus("🎧 हाँ मनीष, बोलिए…")
+        } else {
             // Silently back to wake listening. No spoken prompt for next task.
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
         }
+    }
+    // Safety net only: if TTS callbacks somehow never fire, don't stay deaf.
+    private val speechWatchdog = Runnable {
+        if (!destroyed && ttsActive) onSpeechFinished()
+    }
+
+    /** Called synchronously from speak() BEFORE TTS audio starts. */
+    private fun onSpeechStart() {
+        ttsActive = true
+        busyUntil = Long.MAX_VALUE / 2
+        ignoreResultsUntil = Long.MAX_VALUE / 2
+        handler.removeCallbacks(resumeRunnable)
+        handler.removeCallbacks(speechWatchdog)
+        handler.postDelayed(speechWatchdog, 30000)
+        try { speechService?.setPause(true) } catch (e: Exception) {}
+    }
+
+    /** All TTS utterances done/error: cooldown, then resume listening. */
+    private fun onSpeechFinished() {
+        if (!ttsActive) return
+        ttsActive = false
+        handler.removeCallbacks(speechWatchdog)
+        val resumeAt = System.currentTimeMillis() + COOLDOWN_MS
+        busyUntil = resumeAt
+        // Discard anything the recognizer emits from audio buffered during
+        // speech, plus a short grace window for echo tail/reverb.
+        ignoreResultsUntil = resumeAt + ECHO_GRACE_MS
+        handler.removeCallbacks(resumeRunnable)
+        handler.postDelayed(resumeRunnable, COOLDOWN_MS)
     }
 
     override fun onCreate() {
         super.onCreate()
         processor = CommandProcessor(this)
+        processor.onSpeechStart = { onSpeechStart() }
+        processor.onSpeechFinished = { handler.post { onSpeechFinished() } }
         startForeground(NOTIFICATION_ID, buildNotification("दोस्त तैयार हो रहा है…"))
         setStatus("⏳ दोस्त तैयार हो रहा है (पहली बार थोड़ा समय लगेगा)…")
         // Unpack bundled Hindi model from assets, then start continuous listening.
@@ -91,20 +143,12 @@ class AssistantService : Service(), RecognitionListener {
             speechService = SpeechService(recognizer, 16000.0f)
             speechService?.startListening(this)
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+            // speak() hard-pauses recognition before audio starts (v3.2).
             processor.speak("हो गया मनीष, तुम्हारा दोस्त चालू हो गया। Hey दोस्त बोलकर काम बोल देना")
-            pauseWhileSpeaking(3500)
         } catch (e: Exception) {
             setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message}")
             processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
         }
-    }
-
-    /** Pause recognition while TTS speaks so दोस्त doesn't hear itself. */
-    private fun pauseWhileSpeaking(ms: Long) {
-        busyUntil = System.currentTimeMillis() + ms
-        try { speechService?.setPause(true) } catch (e: Exception) {}
-        handler.removeCallbacks(resumeRunnable)
-        handler.postDelayed(resumeRunnable, ms)
     }
 
     private fun setStatus(text: String, notify: Boolean = true) {
@@ -155,7 +199,8 @@ class AssistantService : Service(), RecognitionListener {
         lastCommandText = command; lastCommandAt = now
         setStatus("👂 सुना: “$heardFull”\n▶ काम: $command")
         Toast.makeText(this, "सुना: $heardFull", Toast.LENGTH_SHORT).show()
-        pauseWhileSpeaking(4500)
+        // Busy from now until TTS actually finishes + cooldown (v3.2).
+        busyUntil = Long.MAX_VALUE / 2
         val handled = try {
             processor.handle(command)
         } catch (e: Exception) {
@@ -168,15 +213,23 @@ class AssistantService : Service(), RecognitionListener {
                 "ऐसे बोलिए: Hey दोस्त, सतीश वर्मा को call करो। या, Hey दोस्त, YouTube पे गाना play करो")
             setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
         }
+        if (!processor.isSpeaking) {
+            // Path that spoke nothing: don't stay busy/paused forever.
+            busyUntil = 0L
+            handler.post(resumeRunnable)
+        }
     }
 
     private fun onHeardText(text: String) {
         val clean = text.trim()
         if (clean.isBlank() || destroyed) return
-        // One task at a time: while executing/speaking result or failure
-        // reason, ignore new wake words. No prompt until this task is done.
-        if (System.currentTimeMillis() < busyUntil) return
         val now = System.currentTimeMillis()
+        // One task at a time + self-echo guard: while दोस्त is speaking, in
+        // cooldown, or within the echo grace window, discard everything —
+        // wake words included. No prompt until this task is done.
+        if (ttsActive || processor.isSpeaking) return
+        if (now < busyUntil || now < ignoreResultsUntil) return
+        if (now - processor.lastSpeechEndedAt < 3000 && processor.isEcho(clean)) return
         val rest = afterWake(clean)
         when {
             rest != null && rest.length >= 3 -> {
@@ -184,11 +237,11 @@ class AssistantService : Service(), RecognitionListener {
                 executeCommand(rest, clean)
             }
             rest != null -> {
-                // Only "Hey दोस्त" heard — next sentence is the command.
-                awaitingCommandUntil = now + 10000
-                setStatus("🎧 हाँ मनीष, बोलिए… (10 second में काम बोलिए)")
+                // Only "Hey दोस्त" heard — sentence AFTER the reply+cooldown
+                // is the command (awaiting window opens in resumeRunnable).
+                awaitingAfterSpeech = true
+                awaitingCommandUntil = 0
                 processor.speak("हाँ मनीष, मैं सुन रहा हूँ, बोलो दोस्त")
-                pauseWhileSpeaking(2000)
             }
             now < awaitingCommandUntil -> {
                 awaitingCommandUntil = 0
@@ -202,7 +255,8 @@ class AssistantService : Service(), RecognitionListener {
     }
 
     override fun onPartialResult(hypothesis: String?) {
-        if (hypothesis.isNullOrBlank()) return
+        if (hypothesis.isNullOrBlank() || ttsActive || processor.isSpeaking) return
+        if (System.currentTimeMillis() < ignoreResultsUntil) return
         try {
             val partial = JSONObject(hypothesis).optString("partial").trim()
             if (partial.length >= 3 && afterWake(partial) != null) {
@@ -246,5 +300,7 @@ class AssistantService : Service(), RecognitionListener {
         @Volatile var lastStatus: String =
             "⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए"
         private const val NOTIFICATION_ID = 1001
+        private const val COOLDOWN_MS = 1100L   // silence after TTS ends
+        private const val ECHO_GRACE_MS = 700L  // discard buffered echo results
     }
 }
