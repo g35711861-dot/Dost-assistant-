@@ -71,6 +71,9 @@ class AssistantService : Service() {
     @Volatile private var modelEn: Model? = null
     @Volatile private var modelEnLoading = false
     @Volatile private var lastPartialAt = 0L
+    @Volatile private var maxRmsRecent = 0.0
+    @Volatile private var streamStartedAt = 0L
+    @Volatile private var wakeHintShown = false
     @Volatile private var lastFrameAt = 0L
     private lateinit var processor: CommandProcessor
     private val handler = Handler(Looper.getMainLooper())
@@ -91,7 +94,7 @@ class AssistantService : Service() {
     @Volatile private var audioThread: Thread? = null
     @Volatile private var lastAudioAt = 0L
     @Volatile private var lastEnergyAt = 0L
-    @Volatile private var audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
+    @Volatile private var audioSource = MediaRecorder.AudioSource.MIC
     @Volatile private var speakingNow = false // VAD: Manish's voice present
     @Volatile private var streamGeneration = 0
     @Volatile private var micTestUntil = 0L
@@ -134,12 +137,22 @@ class AssistantService : Service() {
         if (!destroyed && ttsActive) onSpeechFinished()
     }
 
-    /** Wake heard: one soft tone + vibration, NO spoken prompt. */
-    private fun wakeSignal() {
+    @Volatile private var lastWakeToneAt = 0L
+
+    /** Wake heard. Partial wake: soft tone + vibration + green.
+     *  Wake ALONE (no command in same utterance): friendly spoken
+     *  greeting with saved name, then green listening for question.
+     *  Wake+command together: task directly, no greeting delay.
+     *  Greeting never repeats between follow-up commands. */
+    private fun wakeSignal(greet: Boolean = false) {
+        wakeCount++
         conversationMode = true
-        conversationUntil = System.currentTimeMillis() + 20000
+        conversationUntil = System.currentTimeMillis() + 30000
         overlay?.state = DostOverlay.State.LISTENING
         setStatus("🟢 अब बोलो, सुन रहा हूँ")
+        val nowTone = System.currentTimeMillis()
+        if (nowTone - lastWakeToneAt < 2500 && !greet) return
+        lastWakeToneAt = nowTone
         try {
             val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 130)
@@ -155,6 +168,15 @@ class AssistantService : Service() {
                 vib?.vibrate(70)
             }
         } catch (e: Exception) {}
+        if (greet && !processor.isSpeaking) {
+            val name = getSharedPreferences("dost_profile", Context.MODE_PRIVATE)
+                .getString("user_name", null)?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "Manish"
+            // Echo-safe: TTS strict-interrupt + echo filter + cooldown
+            // already prevent greeting becoming a command.
+            processor.speak("हाँ $name, बोलो, क्या बोलना चाहते हो?")
+            conversationUntil = System.currentTimeMillis() + 40000
+        }
     }
 
     private fun onSpeechStart() {
@@ -173,6 +195,8 @@ class AssistantService : Service() {
         handler.removeCallbacks(speechWatchdog)
         // Cooldown + echo grace: discard audio, stream keeps running.
         ignoreUntil = System.currentTimeMillis() + COOLDOWN_MS + ECHO_GRACE_MS
+        if (conversationMode)
+            conversationUntil = System.currentTimeMillis() + 25000
         handler.removeCallbacks(resumeRunnable)
         handler.postDelayed(resumeRunnable, COOLDOWN_MS)
     }
@@ -228,6 +252,7 @@ class AssistantService : Service() {
         StorageService.unpack(this, "model-en", "model-en-unpacked",
             { unpacked: Model ->
                 modelEnLoading = false; modelEn = unpacked; enModelReady = true
+                if (!destroyed) ensureListening()
                 setStatus(lastStatus)
             },
             { exception: IOException ->
@@ -244,10 +269,12 @@ class AssistantService : Service() {
                             copyAssetDir("model-en", dest)
                         }
                         val m = Model(dest.absolutePath)
-                        handler.post { modelEn = m; enModelReady = true }
+                        handler.post { modelEn = m; enModelReady = true
+                                if (!destroyed) ensureListening() }
                     } catch (e: Exception) {
                         handler.post {
                             micError = "English voice model: ${e.message} (Hindi से सुनना चालू है)"
+                            lastError = micError
                             handler.postDelayed({ loadEnModel(0) }, 15000)
                         }
                     }
@@ -281,7 +308,7 @@ class AssistantService : Service() {
                             handler.post { model = m; modelReady = true; if (!destroyed) startAudioStream(greet = false) }
                         } catch (e: Exception) {
                             handler.post {
-                                micError = "Voice model: ${e.message}"
+                                micError = "Voice model: ${e.message}"; lastError = micError
                                 setStatus("⚠️ Voice model तैयार नहीं हो पाया: ${e.message} — 10 second में फिर कोशिश")
                                 overlay?.state = DostOverlay.State.OFF
                                 handler.postDelayed({ loadModel(0) }, 10000)
@@ -326,10 +353,10 @@ class AssistantService : Service() {
         try { if (wakeLock?.isHeld != true) wakeLock?.acquire() } catch (e: Exception) {}
         overlay?.show()
         if (modelEn == null) loadEnModel()
-        when {
-            model == null -> loadModel()
-            audioThread == null || audioThread?.isAlive != true -> startAudioStream(greet = false)
-        }
+        if (model == null) loadModel()
+        if ((model != null || modelEn != null) &&
+            (audioThread == null || audioThread?.isAlive != true))
+            startAudioStream(greet = false)
     }
 
     private fun watchdogTick() {
@@ -346,20 +373,46 @@ class AssistantService : Service() {
                 streamGeneration++; audioThread?.interrupt(); audioThread = null
                 startAudioStream(greet = false)
             }
-            // Screen-off mic muted by OEM: frames arrive but all zero.
-            // Switch audio source once and restart the ONE stream.
-            lastEnergyAt > 0 && now - lastEnergyAt > 30000 && !ttsActive -> {
-                // v5.2: rotate source sooner (45 s of dead silence):
-                // VOICE_RECOGNITION -> MIC -> CAMCORDER -> back.
+            // Mic muted by OEM: frames arrive but near-zero energy.
+            // v5.4: judge by MAX rms in the last window (tiny noise
+            // rms>3 used to block rotation forever on vivo).
+            audioThread?.isAlive == true && streamStartedAt > 0 &&
+                now - streamStartedAt > 25000 && maxRmsRecent < 20.0 &&
+                !ttsActive -> {
                 audioSource = nextAudioSource(audioSource)
-                lastEnergyAt = now
-                micError = "Mic से आवाज़ नहीं आ रही — दूसरा mic mode (${sourceName(audioSource)}) चालू किया। फिर भी न सुने तो app एक बार खोलो, battery restriction हटाओ"
+                lastEnergyAt = now; maxRmsRecent = 0.0
+                micError = "Mic से आवाज़ नहीं आ रही — दूसरा mic mode (${sourceName(audioSource)}) चालू किया"
+                lastError = micError
                 setStatus("⚠️ $micError")
                 streamGeneration++; audioThread?.interrupt(); audioThread = null
                 startAudioStream(greet = false)
             }
         }
+        if (!wakeHintShown && audioThread?.isAlive == true &&
+            streamStartedAt > 0 && now - streamStartedAt > 90000 &&
+            wakeCount == 0 && lastPartialAt == 0L) {
+            wakeHintShown = true
+            setStatus("🎤 Hey Jarvis सुनाई नहीं दे रहा — बड़ा mic button दबाकर बोलो")
+        }
+        maxRmsRecent = 0.0
+        updateDiag()
         setStatus(lastStatus)
+    }
+
+    private fun updateDiag() {
+        val perm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        diagLine = "📡 Service: ${if (isRunning) "चालू ✅" else "बंद ❌"}" +
+            " • Mic permission: ${if (perm) "✅" else "❌"}" +
+            "\n🎤 Mic frames: $framesPerSec/sec • mode: $micSourceName" +
+            " • level: $micLevel%" +
+            "\n🧠 Hindi model: ${if (modelReady) "तैयार ✅" else "तैयार नहीं ⏳"}" +
+            " • English model: ${if (enModelReady) "तैयार ✅" else "तैयार नहीं ⏳"}" +
+            "\n👂 आखिरी सुना: ${lastHeard.ifBlank { "अभी कुछ नहीं" }}" +
+            "\n🔔 Wake कितनी बार सुना: $wakeCount" +
+            (if (lastError.isNotBlank()) "\n⚠️ आखिरी गलती: $lastError" else "") +
+            (if (micError.isNotBlank() && micError != lastError)
+                "\n⚠️ $micError" else "")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -422,7 +475,7 @@ class AssistantService : Service() {
             return START_STICKY
         }
         if (intent?.action == ACTION_WAKE) {
-            wakeSignal()
+            wakeSignal(greet = true)
             ensureListening()
             return START_STICKY
         }
@@ -477,15 +530,17 @@ class AssistantService : Service() {
     }
 
     private fun nextAudioSource(cur: Int): Int = when (cur) {
-        MediaRecorder.AudioSource.VOICE_RECOGNITION -> MediaRecorder.AudioSource.MIC
-        MediaRecorder.AudioSource.MIC -> MediaRecorder.AudioSource.CAMCORDER
-        else -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+        MediaRecorder.AudioSource.MIC -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+        MediaRecorder.AudioSource.VOICE_RECOGNITION -> MediaRecorder.AudioSource.CAMCORDER
+        MediaRecorder.AudioSource.CAMCORDER -> 9 // UNPROCESSED
+        else -> MediaRecorder.AudioSource.MIC
     }
 
     private fun sourceName(src: Int): String = when (src) {
         MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
         MediaRecorder.AudioSource.MIC -> "MIC"
         MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER"
+        9 -> "UNPROCESSED"
         else -> "mode $src"
     }
 
@@ -510,7 +565,7 @@ class AssistantService : Service() {
      * - Auto-calibration of the noise floor in the first 2 seconds.
      */
     private fun startAudioStream(greet: Boolean) {
-        val m = model ?: return
+        if (model == null && modelEn == null) return
         if (audioThread?.isAlive == true) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED) {
@@ -525,11 +580,17 @@ class AssistantService : Service() {
             var record: AudioRecord? = null
             var recHi: Recognizer? = null
             var recEn: Recognizer? = null
+            // v5.4 grammar-constrained WAKE recognizers: tiny vocab
+            // ("hey jarvis"/"jarvis"/"hey dost" + [unk]) is far more
+            // sensitive than free recognition for the wake phrase.
+            var recWakeEn: Recognizer? = null
+            var recWakeHi: Recognizer? = null
             var aec: AcousticEchoCanceler? = null
             var ns: NoiseSuppressor? = null
             var hwAgc: AutomaticGainControl? = null
             try {
-                recHi = Recognizer(m, 16000.0f)
+                // Recognizers are created in the loop as each model
+                // becomes ready; stream never waits for both.
                 val minBuf = AudioRecord.getMinBufferSize(16000,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 record = AudioRecord(audioSource,
@@ -551,16 +612,17 @@ class AssistantService : Service() {
                     val sid = record.audioSessionId
                     if (AcousticEchoCanceler.isAvailable())
                         aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
-                    if (NoiseSuppressor.isAvailable())
-                        ns = NoiseSuppressor.create(sid)?.apply { enabled = true }
-                    if (AutomaticGainControl.isAvailable())
-                        hwAgc = AutomaticGainControl.create(sid)?.apply { enabled = true }
+                    // v5.4: NoiseSuppressor + hardware AGC REMOVED —
+                    // on vivo they can suppress/zero far-field speech
+                    // so wake is never heard. AEC only; echo is also
+                    // handled by strict-interrupt + echo filter.
                 } catch (e: Exception) {}
                 recognizerState = "🎧 Hindi" +
                     (if (modelEn != null) "+English" else "") +
                     " recognizer चालू" +
                     (if (aec != null) " • echo-canceler ON" else "")
-                lastAudioAt = System.currentTimeMillis()
+                streamStartedAt = System.currentTimeMillis()
+                lastAudioAt = streamStartedAt
                 lastEnergyAt = lastAudioAt
                 lastFrameAt = lastAudioAt
                 handler.post {
@@ -608,6 +670,8 @@ class AssistantService : Service() {
                 fun resetBoth() {
                     try { recHi?.reset() } catch (e: Exception) {}
                     try { recEn?.reset() } catch (e: Exception) {}
+                    try { recWakeEn?.reset() } catch (e: Exception) {}
+                    try { recWakeHi?.reset() } catch (e: Exception) {}
                     pendingHi = ""; pendingEn = ""
                 }
 
@@ -636,6 +700,7 @@ class AssistantService : Service() {
                         frameWindowCount = 0; frameWindowStart = now0
                     }
                     val rms = rmsOf(buffer, read)
+                    if (rms > maxRmsRecent) maxRmsRecent = rms
                     if (rms > 3.0) lastEnergyAt = now0
                     micRms = rms
                     micLevel = (rms / 40.0).toInt().coerceIn(0, 100)
@@ -656,9 +721,8 @@ class AssistantService : Service() {
                                     prefs.edit().putInt("calibrated_floor",
                                         calibratedFloor).apply()
                                 } catch (e: Exception) {}
-                                handler.post {
-                                    setStatus("🎚️ Mic calibration हो गया — शोर level $calibratedFloor, अब “Hey Jarvis” बोलो")
-                                }
+                                // Calibration result only in Settings diag,
+                                // never as long text on Home.
                             }
                         }
                     }
@@ -689,18 +753,48 @@ class AssistantService : Service() {
                             }
                         }
                     }
-                    // English recognizer joins as soon as its model loads.
+                    // Recognizers join as soon as their model loads.
+                    if (recHi == null && model != null) {
+                        try { recHi = Recognizer(model, 16000.0f) }
+                        catch (e: Exception) { lastError = "Hindi recognizer: ${e.message}" }
+                    }
+                    if (recWakeHi == null && model != null) {
+                        try {
+                            recWakeHi = Recognizer(model, 16000.0f,
+                                "[\"हे जार्विस\", \"हेलो जार्विस\", \"जार्विस\", " +
+                                "\"हे दोस्त\", \"हेलो दोस्त\", \"दोस्त\", " +
+                                "\"चुप रहो\", \"रुक जाओ\", \"[unk]\"]")
+                        } catch (e: Exception) {
+                            lastError = "Hindi wake recognizer: ${e.message}"
+                            recWakeHi = null
+                        }
+                    }
                     if (recEn == null && modelEn != null) {
                         try {
                             recEn = Recognizer(modelEn, 16000.0f)
                             recognizerState = "🎧 Hindi+English recognizer चालू" +
                                 (if (aec != null) " • echo-canceler ON" else "")
-                        } catch (e: Exception) {}
+                        } catch (e: Exception) { lastError = "English recognizer: ${e.message}" }
+                    }
+                    if (recWakeEn == null && modelEn != null) {
+                        try {
+                            recWakeEn = Recognizer(modelEn, 16000.0f,
+                                "[\"hey jarvis\", \"hello jarvis\", \"hi jarvis\", " +
+                                "\"jarvis\", \"hey dost\", \"hello dost\", \"dost\", " +
+                                "\"stop\", \"[unk]\"]")
+                        } catch (e: Exception) {
+                            lastError = "English wake recognizer: ${e.message}"
+                            recWakeEn = null
+                        }
                     }
                     // NO VAD GATING: both recognizers get every frame.
                     val epHi = try { recHi?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
                         catch (e: Exception) { false }
                     val epEn = try { recEn?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
+                        catch (e: Exception) { false }
+                    val epWakeEn = try { recWakeEn?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
+                        catch (e: Exception) { false }
+                    val epWakeHi = try { recWakeHi?.acceptWaveForm(chunkRec, chunkRec.size) ?: false }
                         catch (e: Exception) { false }
                     val now = System.currentTimeMillis()
 
@@ -711,6 +805,12 @@ class AssistantService : Service() {
                         if (epHi) texts.add(resultOf(recHi)) else texts.add(partialOf(recHi))
                         if (recEn != null) {
                             if (epEn) texts.add(resultOf(recEn)) else texts.add(partialOf(recEn))
+                        }
+                        if (recWakeEn != null) {
+                            if (epWakeEn) texts.add(resultOf(recWakeEn)) else texts.add(partialOf(recWakeEn))
+                        }
+                        if (recWakeHi != null) {
+                            if (epWakeHi) texts.add(resultOf(recWakeHi)) else texts.add(partialOf(recWakeHi))
                         }
                         val hit = texts.firstOrNull {
                             it.isNotBlank() && isStrictInterrupt(it) && !isEchoStrong(it)
@@ -748,6 +848,25 @@ class AssistantService : Service() {
                     preRoll.addLast(chunkRaw)
                     while (preRoll.size > 12) preRoll.removeFirst() // 1.2 s
 
+                    // v5.4 WAKE from grammar recognizers (most sensitive path)
+                    if (!conversationMode) {
+                        val wakeTexts = mutableListOf<String>()
+                        if (recWakeEn != null) wakeTexts.add(
+                            if (epWakeEn) resultOf(recWakeEn) else partialOf(recWakeEn))
+                        if (recWakeHi != null) wakeTexts.add(
+                            if (epWakeHi) resultOf(recWakeHi) else partialOf(recWakeHi))
+                        val wakeHit = wakeTexts.firstOrNull {
+                            it.isNotBlank() && afterWake(it) != null && !isEchoStrong(it)
+                        }
+                        if (wakeHit != null && now - wakeSeenAt > 3000) {
+                            wakeSeenAt = now
+                            lastHeard = wakeHit; lastPartialAt = now
+                            broadcastLevel()
+                            try { recWakeEn?.reset() } catch (e: Exception) {}
+                            try { recWakeHi?.reset() } catch (e: Exception) {}
+                            handler.post { wakeSignal() }
+                        }
+                    }
                     if (epHi) pendingHi = resultOf(recHi)
                     if (epEn) pendingEn = resultOf(recEn)
                     if (!epHi || !epEn) {
@@ -772,7 +891,8 @@ class AssistantService : Service() {
                             }
                         }
                     }
-                    val bothDone = epHi && (recEn == null || epEn)
+                    val bothDone = (recHi == null || epHi) &&
+                        (recEn == null || epEn) && (epHi || epEn)
                     val silenceDone = silenceChunks >= 7 && lastVoiceAt > 0 &&
                         now - lastVoiceAt > 700 &&
                         (pendingHi.isNotBlank() || pendingEn.isNotBlank() ||
@@ -806,6 +926,7 @@ class AssistantService : Service() {
             } catch (e: Exception) {
                 if (!destroyed) handler.post {
                     recognizerState = "⚠️ सुनने में दिक्कत: ${e.message}"
+                    lastError = recognizerState
                     setStatus("⚠️ सुनने में दिक्कत (${e.message}) — खुद फिर चालू कर रहा हूँ")
                     overlay?.state = DostOverlay.State.OFF
                     handler.postDelayed({ ensureListening() }, 3000)
@@ -818,6 +939,8 @@ class AssistantService : Service() {
                 try { record?.release() } catch (e: Exception) {}
                 try { recHi?.close() } catch (e: Exception) {}
                 try { recEn?.close() } catch (e: Exception) {}
+                try { recWakeEn?.close() } catch (e: Exception) {}
+                try { recWakeHi?.close() } catch (e: Exception) {}
                 if (audioThread === Thread.currentThread()) audioThread = null
             }
         }
@@ -863,6 +986,7 @@ class AssistantService : Service() {
 
     /** Live mic level / heard text for the app panel (no notification). */
     private fun broadcastLevel() {
+        updateDiag()
         try {
             sendBroadcast(Intent(ACTION_LEVEL).setPackage(packageName)
                 .putExtra(EXTRA_LEVEL, micLevel)
@@ -876,7 +1000,8 @@ class AssistantService : Service() {
                 .putExtra(EXTRA_EN_MODEL, enModelReady)
                 .putExtra(EXTRA_FRAMES, framesPerSec)
                 .putExtra(EXTRA_RECOGNIZER, recognizerState)
-                .putExtra(EXTRA_REPLY, CommandProcessor.lastReplyText))
+                .putExtra(EXTRA_REPLY, CommandProcessor.lastReplyText)
+                .putExtra(EXTRA_DIAG, diagLine))
         } catch (e: Exception) {}
     }
 
@@ -1065,8 +1190,8 @@ class AssistantService : Service() {
                 handleCommandText(rest, text, audio, wakeInAudio = true)
             }
             rest != null -> {
-                // Code word only: tone+vibration, green 20 s for command.
-                wakeSignal()
+                // Code word only: spoken greeting, then green listening.
+                wakeSignal(greet = true)
             }
             conversationMode || processor.awaitingReply -> {
                 handleCommandText(text.lowercase(Locale.ROOT), text, audio,
@@ -1183,7 +1308,7 @@ class AssistantService : Service() {
             return
         }
         if (command.isBlank()) {
-            wakeSignal()
+            wakeSignal(greet = true)
             return
         }
         if (isStopListening(command)) {
@@ -1327,17 +1452,21 @@ class AssistantService : Service() {
         const val EXTRA_ERROR = "error"
         const val EXTRA_MODEL = "model"
         const val EXTRA_REPLY = "reply"
+        const val EXTRA_DIAG = "diag"
         // v5.2 live hearing state for the app panel.
         @Volatile var micLevel: Int = 0
         @Volatile var micRms: Double = 0.0
         @Volatile var lastHeard: String = ""
-        @Volatile var micSourceName: String = "VOICE_RECOGNITION"
+        @Volatile var micSourceName: String = "MIC"
         @Volatile var micError: String = ""
         @Volatile var modelReady: Boolean = false
         @Volatile var enModelReady: Boolean = false
         @Volatile var framesPerSec: Int = 0
         @Volatile var recognizerState: String = "तैयार हो रहा है"
         @Volatile var calibratedFloor: Int = 0
+        @Volatile var lastError: String = ""
+        @Volatile var wakeCount: Int = 0
+        @Volatile var diagLine: String = "तैयार हो रहा है"
         const val EXTRA_CONTINUOUS = "continuous"
         @Volatile var isRunning: Boolean = false
         @Volatile var lastStatus: String =
@@ -1356,13 +1485,19 @@ class AssistantService : Service() {
                 if (!p.getBoolean("migrated_v51", false)) {
                     p.edit().putBoolean("listening_enabled", true)
                         .putBoolean("migrated_v51", true)
-                    .putBoolean("migrated_v53", true).apply()
+                    .putBoolean("migrated_v53", true)
+                    .putBoolean("migrated_v54", true).apply()
                 }
                 // v5.3: force ON once — a v5.2 stop tap must not leave
                 // JARVIS deaf after the update.
                 if (!p.getBoolean("migrated_v53", false)) {
                     p.edit().putBoolean("listening_enabled", true)
                         .putBoolean("migrated_v53", true).apply()
+                }
+                // v5.4: force ON once more — wake must start by itself.
+                if (!p.getBoolean("migrated_v54", false)) {
+                    p.edit().putBoolean("listening_enabled", true)
+                        .putBoolean("migrated_v54", true).apply()
                 }
             } catch (e: Exception) {}
         }

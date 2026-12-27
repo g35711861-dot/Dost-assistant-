@@ -130,6 +130,7 @@ class MainActivity : Activity() {
     private lateinit var alwaysOnView: TextView
     private lateinit var micView: TextView
     private lateinit var heardView: TextView
+    private var batteryBtn: Button? = null
     private var tapRecognizer: SpeechRecognizer? = null
     private lateinit var hud: HudView
     private var running = false
@@ -149,11 +150,14 @@ class MainActivity : Activity() {
                     i.getStringExtra(AssistantService.EXTRA_REPLY) ?: "",
                     i.getBooleanExtra(AssistantService.EXTRA_EN_MODEL, false),
                     i.getIntExtra(AssistantService.EXTRA_FRAMES, 0),
-                    i.getStringExtra(AssistantService.EXTRA_RECOGNIZER) ?: "")
+                    i.getStringExtra(AssistantService.EXTRA_RECOGNIZER) ?: "",
+                    i.getStringExtra(AssistantService.EXTRA_DIAG) ?: "")
                 return
             }
             i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let {
-                statusView.text = it; running = AssistantService.isRunning
+                // Home shows ONE short state line only (Manish, 27 Dec).
+                statusView.text = it.lineSequence().first().take(64)
+                running = AssistantService.isRunning
                 hud.active = true
                 when {
                     it.startsWith("🟢") -> {
@@ -184,7 +188,8 @@ class MainActivity : Activity() {
                                 reply: String = "",
                                 enModel: Boolean = false,
                                 frames: Int = 0,
-                                recognizer: String = "") {
+                                recognizer: String = "",
+                                diag: String = "") {
         if (::heardView.isInitialized && heard.isNotBlank())
             heardView.text = "👂 सुना: $heard"
         if (!::micView.isInitialized) return
@@ -192,7 +197,8 @@ class MainActivity : Activity() {
             "░".repeat(20 - (level / 5).coerceIn(0, 20))
         val perm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        micView.text = "🎤 Mic level: $bars $level% (RMS $rms)\n" +
+        micView.text = (if (diag.isNotBlank()) diag + "\n" else "") +
+            "🎤 Mic level: $bars $level% (RMS $rms)\n" +
             "👂 आखिरी सुना: ${heard.ifBlank { "अभी कुछ नहीं" }}\n" +
             "💤 हालत: ${wakeState.ifBlank { "—" }} • Mic mode: ${source.ifBlank { "—" }}\n" +
             (if (model) "✅ Hindi model तैयार" else "⏳ Hindi model तैयार हो रहा है") +
@@ -264,12 +270,13 @@ class MainActivity : Activity() {
         // Quick tiles like the design: YouTube / WhatsApp / Browser / गाना
         val tiles = GridLayout(this).apply { columnCount = 4 }
         for ((name, cmd) in listOf(
-                "▶\nYouTube\nखोलो" to "youtube खोलो",
-                "💬\nWhatsApp\nखोलो" to "whatsapp खोलो",
-                "🌐\nBrowser\nखोलो" to "browser खोलो",
-                "🎵\nगाना\nचलाओ" to "music चलाओ")) {
+                "▶ YouTube\nखोलो" to "youtube खोलो",
+                "💬 WhatsApp\nखोलो" to "whatsapp खोलो",
+                "🌐 Browser\nखोलो" to "browser खोलो",
+                "🎵 गाना\nचलाओ" to "music चलाओ")) {
             tiles.addView(Button(this).apply {
-                text = name; textSize = 14f; setTextColor(Color.WHITE)
+                text = name; textSize = 12f; setTextColor(Color.WHITE)
+                maxLines = 2; setPadding(2, 18, 2, 18)
                 background = panelBg(); isAllCaps = false
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = 0; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
@@ -283,38 +290,55 @@ class MainActivity : Activity() {
         }
         layout.addView(tiles)
 
-        statusView = label(AssistantService.lastStatus, 18f, Color.parseColor("#E0F2FE")).apply {
-            background = panelBg()
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 8, 0, 18) }
-        }
+        // v5.4 clean Home (Manish): robot, pill, ONE short state
+        // line, mic button, type row, tiles, nav. Nothing long below.
+        statusView = label(AssistantService.lastStatus.lineSequence().first().take(64),
+            17f, Color.parseColor("#E0F2FE"))
         layout.addView(statusView)
 
         alwaysOnView = label("", 15f, Color.parseColor("#A5F3FC")).apply {
-            background = panelBg()
+            background = panelBg(); gravity = Gravity.START
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, 18) }
-        }
-        layout.addView(alwaysOnView)
+            ).apply { setMargins(0, 8, 0, 8) }
+        } // Settings panel में जाएगा, Home पर नहीं
 
-        micView = label("🎤 Mic level: —\n👂 आखिरी सुना: अभी कुछ नहीं", 15f,
+        micView = label("🎤 हालत तैयार हो रही है…", 16f,
             Color.parseColor("#A5F3FC")).apply {
             background = panelBg(); gravity = Gravity.START
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, 10) }
-        }
-        layout.addView(micView)
-        heardView = label("👂 सुना: अभी कुछ नहीं — Hey Jarvis बोलो", 20f,
-            Color.parseColor("#A5F3FC")).apply {
-            background = panelBg()
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 0, 10) }
-        }
+            ).apply { setMargins(0, 8, 0, 8) }
+        } // Settings panel में जाएगा (screenshot के लिए)
+        heardView = label("👂 सुना: —", 16f, Color.parseColor("#A5F3FC"))
         layout.addView(heardView)
+        // ONE short button only if vivo battery/autostart will kill
+        // listening; hidden otherwise (Manish screenshot, 27 Dec).
+        batteryBtn = Button(this).apply {
+            textSize = 16f; setTextColor(Color.WHITE); isAllCaps = false
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B45309")); cornerRadius = 28f
+                setStroke(3, Color.parseColor("#FCD34D"))
+            }
+            setPadding(20, 24, 20, 24)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 8, 0, 8) }
+            visibility = View.GONE
+            setOnClickListener {
+                val pm = getSystemService(PowerManager::class.java)
+                if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                    requestBatteryExemption()
+                } else {
+                    getSharedPreferences("jarvis_always_on", MODE_PRIVATE)
+                        .edit().putBoolean("autostart_tapped", true).apply()
+                    openVivoAutostart()
+                }
+                refreshBatteryButton()
+            }
+        }
+        layout.addView(batteryBtn)
         // v5.3 reliable fallback: Google tap-to-talk (hi-IN + en-IN).
         layout.addView(Button(this).apply {
             text = "🎤 बोलकर काम दो (दबाओ और बोलो)"; textSize = 19f
@@ -329,42 +353,57 @@ class MainActivity : Activity() {
             ).apply { setMargins(0, 6, 0, 6) }
             setOnClickListener { startTapToTalk() }
         })
-        layout.addView(hudButton("🎤 आवाज़ test करो (दबाकर 5 second बोलो)") {
+        val micTestBtn = hudButton("🎤 आवाज़ test करो (दबाकर 5 second बोलो)") {
             try {
                 startService(Intent(this, AssistantService::class.java)
                     .setAction(AssistantService.ACTION_MIC_TEST))
                 statusView.text = "🎤 Test चल रहा है — 5 second कुछ बोलो, level ऊपर दिखेगा"
             } catch (e: Exception) { startAssistant() }
-        })
+        }
 
-        // v5.2 essential controls — clean main screen, big orb centre.
-        layout.addView(Button(this).apply {
-            text = "⏹ बंद करो (JARVIS पूरी तरह बंद)"; textSize = 19f
+        // Compact stop/start row on Home (short, design-clean).
+        val stopStartRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        layout.addView(stopStartRow)
+        stopStartRow.addView(Button(this).apply {
+            text = "⏹ बंद करो"; textSize = 17f
             setTextColor(Color.WHITE); isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#B91C1C")); cornerRadius = 28f
                 setStroke(3, Color.parseColor("#FCA5A5"))
             }
-            setPadding(20, 30, 20, 30)
+            setPadding(20, 24, 20, 24)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 10, 0, 6) }
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { setMargins(0, 10, 6, 6) }
             setOnClickListener { stopAssistant() }
         })
-        layout.addView(Button(this).apply {
-            text = "▶ चालू करो (JARVIS फिर सुनना शुरू करे)"; textSize = 18f
+        stopStartRow.addView(Button(this).apply {
+            text = "▶ चालू करो"; textSize = 17f
             setTextColor(Color.WHITE); isAllCaps = false
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#15803D")); cornerRadius = 28f
                 setStroke(3, Color.parseColor("#86EFAC"))
             }
-            setPadding(20, 28, 20, 28)
+            setPadding(20, 24, 20, 24)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 6, 0, 6) }
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { setMargins(6, 10, 0, 6) }
             setOnClickListener { startAssistant() }
         })
-        layout.addView(hudButton("🔊 आवाज़ test करो (JARVIS बोलेगा)") {
+        // Type row on Home (typing works — keep it, compact).
+        val typeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        layout.addView(typeRow)
+        val speakerTestBtn = hudButton("🔊 आवाज़ test करो (JARVIS बोलेगा)") {
             if (!AssistantService.isListeningEnabled(this)) {
                 toast("JARVIS बंद है — पहले हरा चालू करो button दबाओ")
             } else try {
@@ -372,17 +411,25 @@ class MainActivity : Activity() {
                     .setAction(AssistantService.ACTION_SPEAK_TEST))
                 statusView.text = "🔊 JARVIS बोल रहा है — सुनाई दे तो speaker ठीक है"
             } catch (e: Exception) { startAssistant() }
-        })
+        }
         // Everything long/text-heavy lives in a collapsible panel so
         // the main screen stays a clean Jarvis HUD (Manish, 27 Dec).
         val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        // v5.4: Tasks + Settings panels hidden from Home; nav opens them.
+        val tasksPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; visibility = View.GONE
         }
-        layout.addView(hudButton("⚙️ और options दिखाओ / छिपाओ") {
-            content.visibility =
-                if (content.visibility == View.GONE) View.VISIBLE else View.GONE
-        })
-        layout.addView(content)
+        val settingsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; visibility = View.GONE
+        }
+        settingsPanel.addView(label("⚙️ Settings — हालत (screenshot भेज सकते हो)", 17f, cyan))
+        settingsPanel.addView(alwaysOnView)
+        settingsPanel.addView(micView)
+        settingsPanel.addView(micTestBtn)
+        settingsPanel.addView(speakerTestBtn)
+        settingsPanel.addView(content)
         // Bottom nav like the design: Home / Tasks / Memory / Settings.
         val nav = GridLayout(this).apply { columnCount = 4 }
         for ((name, screen) in listOf(
@@ -397,21 +444,23 @@ class MainActivity : Activity() {
                 }
                 setOnClickListener {
                     when (screen) {
-                        "home" -> { content.visibility = View.GONE
-                            statusView.text = AssistantService.lastStatus }
-                        "tasks" -> { content.visibility = View.VISIBLE
-                            statusView.text = "▦ Tasks — क्या करना चाहते हैं? नीचे चुनो या बोलो" }
-                        "memory" -> { content.visibility = View.VISIBLE
-                            statusView.text = "◷ Memory — नीचे Task history में आपकी गतिविधियाँ हैं" }
-                        else -> { content.visibility = View.VISIBLE
-                            statusView.text = "⚙️ Settings — नीचे Voice, Permission और AI चाबी के option हैं" }
+                        "home" -> { tasksPanel.visibility = View.GONE
+                            settingsPanel.visibility = View.GONE
+                            statusView.text = AssistantService.lastStatus
+                                .lineSequence().first().take(64) }
+                        "tasks" -> { tasksPanel.visibility = View.VISIBLE
+                            settingsPanel.visibility = View.GONE }
+                        else -> { settingsPanel.visibility = View.VISIBLE
+                            tasksPanel.visibility = View.GONE }
                     }
                 }
             })
         }
         layout.addView(nav)
-        // Tasks screen cards (design screen 2) at top of the panel.
-        content.addView(label("क्या करना चाहते हैं?", 19f, Color.WHITE))
+        layout.addView(tasksPanel)
+        layout.addView(settingsPanel)
+        // Tasks screen cards (design screen 2) — only on Tasks tab.
+        tasksPanel.addView(label("क्या करना चाहते हैं?", 19f, Color.WHITE))
         for ((title, sub, cmd) in listOf(
                 Triple("🪪 PAN Card के लिए आवेदन करो", "मैं खुद वेबसाइट खोलकर मदद करूँगा", "PAN card आवेदन करो"),
                 Triple("🏛 सरकारी योजना की जानकारी", "पूरी जानकारी और आवेदन", "सरकारी योजना की जानकारी बताओ"),
@@ -421,13 +470,13 @@ class MainActivity : Activity() {
                 Triple("📞 कॉल लगाओ", "किसे कॉल करना है बताएं", "कॉल लगाओ"),
                 Triple("⬇ नया ऐप डाउनलोड करो", "प्ले स्टोर से डाउनलोड करूँगा", "play store खोलो"),
                 Triple("••• और भी बहुत कुछ…", "बस बोलिए, मैं कर दूँगा", "आप क्या क्या कर सकते हैं"))) {
-            content.addView(hudButton("$title\n$sub  ›") {
+            tasksPanel.addView(hudButton("$title\n$sub  ›") {
                 if (processor == null) processor = CommandProcessor(this@MainActivity)
                 statusView.text = "▶ $cmd"; saveTaskHistory(cmd)
                 processor?.handle(cmd)
             })
         }
-        content.addView(label("⚙️ Settings • ◷ Memory • कार्य प्रगति — नीचे", 15f, cyan))
+        content.addView(label("⚙️ Settings • ◷ Memory", 15f, cyan))
 
         // Command chips — tap runs the command directly.
         val chips = GridLayout(this).apply { columnCount = 3 }
@@ -461,26 +510,34 @@ class MainActivity : Activity() {
 
 
 
-        // ---- JARVIS v5.0: text input + task panel ----
-        content.addView(label("⌨ काम लिखकर भी दो", 17f, cyan))
+        // ---- Type row on Home (compact) ----
         val taskField = EditText(this).apply {
-            hint = "काम लिखो — जैसे: दो into दो, झारखंड की खबर, PAN card आवेदन करो"
+            hint = "या टाइप करके पूछें…"
             setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#67E8F9"))
-            background = panelBg(); setPadding(28, 26, 28, 26); textSize = 16f
+            background = panelBg(); setPadding(28, 22, 28, 22); textSize = 16f
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 10, 0, 0) }
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { setMargins(0, 6, 6, 6) }
         }
-        content.addView(taskField)
-        content.addView(hudButton("▶ काम करो (JARVIS)") {
+        typeRow.addView(taskField)
+        typeRow.addView(Button(this).apply {
+            text = "भेजो"; textSize = 16f; setTextColor(Color.WHITE)
+            background = panelBg(); isAllCaps = false
+            setPadding(28, 22, 28, 22)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 6, 0, 6) }
+            setOnClickListener {
             val cmd = taskField.text.toString().trim()
             if (cmd.isBlank()) toast("पहले काम लिखो")
             else {
                 if (processor == null) processor = CommandProcessor(this@MainActivity)
-                statusView.text = "▶ काम: $cmd\n⏳ JARVIS कर रहा है…"
+                statusView.text = "▶ काम: $cmd"
                 saveTaskHistory(cmd)
                 val ok = processor?.handle(cmd) ?: false
                 if (!ok) statusView.text = "❓ समझ नहीं आया: $cmd"
+            }
             }
         })
         content.addView(hudButton("⏸ शांत करो (सिर्फ Hey Jarvis पर जागेगा)") {
@@ -606,10 +663,10 @@ class MainActivity : Activity() {
         })
         content.addView(label("🔐 Permission panel — नीचे वाले button से एक-एक permission दो", 17f, cyan))
 
-        content.addView(hudButton("1. Mic, Contacts, Call permission दो") { requestPermissions() })
-        content.addView(hudButton("2. Phone lock के लिए Device Admin चालू करो") { enableDeviceAdmin() })
+        content.addView(hudButton("1. Call/SMS के लिए Contacts, Call, SMS permission दो (optional)") { requestOptionalPermissions() })
+        content.addView(hudButton("2. Device Admin चालू करो (optional — सिर्फ़ phone lock command के लिए)") { enableDeviceAdmin() })
         content.addView(hudButton("3. Battery restriction हटाओ (background के लिए)") { requestBatteryExemption() })
-        content.addView(hudButton("4. Back/Home के लिए Accessibility चालू करो") {
+        content.addView(hudButton("4. Accessibility चालू करो (optional — सिर्फ़ Back/Home command के लिए)") {
             try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             catch (e: Exception) { toast("Settings > Accessibility में दोस्त Assistant चालू करो") }
         })
@@ -645,20 +702,28 @@ class MainActivity : Activity() {
                 }
             }
         })
-        content.addView(hudButton("7. दूसरे app के ऊपर दिखाओ (floating icon)") {
-            if (Build.VERSION.SDK_INT >= 23 &&
-                !Settings.canDrawOverlays(this)) {
-                try {
-                    startActivity(Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")))
-                    toast("वहाँ दोस्त को allow करो — किनारे पर छोटा glowing icon आएगा")
-                } catch (e: Exception) {
-                    toast("Settings > Apps > दोस्त > दूसरे app के ऊपर दिखाओ चालू करो")
-                }
-            } else {
-                toast("Floating icon पहले से चालू है")
+        content.addView(hudButton("7. Floating icon चालू/बंद करो (optional — ज़रूरी नहीं, बंद रहने पर system warning नहीं आएगा)") {
+            val prefs = getSharedPreferences("jarvis_always_on", MODE_PRIVATE)
+            val nowOn = prefs.getBoolean("overlay_enabled", false)
+            if (nowOn) {
+                prefs.edit().putBoolean("overlay_enabled", false).apply()
+                toast("Floating icon बंद हो गया — सुनना फिर भी चालू रहेगा")
                 startAssistant()
+            } else {
+                prefs.edit().putBoolean("overlay_enabled", true).apply()
+                if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                    try {
+                        startActivity(Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")))
+                        toast("वहाँ JARVIS को allow करो — किनारे पर छोटा glowing icon आएगा")
+                    } catch (e: Exception) {
+                        toast("Settings > Apps > JARVIS > दूसरे app के ऊपर दिखाओ चालू करो")
+                    }
+                } else {
+                    toast("Floating icon चालू हो गया")
+                    startAssistant()
+                }
             }
         })
 
@@ -697,7 +762,7 @@ class MainActivity : Activity() {
         })
         content.addView(hudButton("▶ JARVIS चालू करो (हमेशा सुनेगा)") { startAssistant() })
         content.addView(hudButton("⏸ शांत करो (Hey Jarvis बोलने पर फिर जागेगा)") { pauseAssistant() })
-        content.addView(label("JARVIS v5.3 • Hindi+English सुनना • echo बंद • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
+        settingsPanel.addView(label("JARVIS v5.4", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
@@ -849,12 +914,20 @@ class MainActivity : Activity() {
         }
     }
 
+    /** v5.4 first setup asks ONLY mic + notification. Contacts/
+     *  call/SMS are optional, asked only from Settings button 1
+     *  when Manish wants call/SMS commands — fewer warnings. */
     private fun requestPermissions() {
-        val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS)
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         requestPermissions(perms.toTypedArray(), 1)
+    }
+
+    private fun requestOptionalPermissions() {
+        requestPermissions(arrayOf(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.SEND_SMS), 2)
     }
 
     private fun enableDeviceAdmin() {
@@ -900,8 +973,7 @@ class MainActivity : Activity() {
         AssistantService.ensureAlwaysOn(this)
         running = true; hud.active = true
         refreshAlwaysOnPanel()
-        statusView.text = "⏳ JARVIS तैयार हो रहा है… फिर Hey Jarvis बोलकर काम बोलिए"
-        toast("JARVIS चालू हो रहा है — Hey Jarvis बोलकर काम बोलिए")
+        statusView.text = "🔵 Hey Jarvis बोलो"
     }
 
     /** Pause only quiets conversation; wake word still works and
@@ -914,7 +986,29 @@ class MainActivity : Activity() {
         toast("शांत हो गया — Hey Jarvis बोलने पर जागेगा")
     }
 
+    private fun refreshBatteryButton() {
+        val btn = batteryBtn ?: return
+        val batteryFree = try {
+            getSystemService(PowerManager::class.java)
+                .isIgnoringBatteryOptimizations(packageName)
+        } catch (e: Exception) { true }
+        val autostartDone = getSharedPreferences("jarvis_always_on", MODE_PRIVATE)
+            .getBoolean("autostart_tapped", false)
+        when {
+            !batteryFree -> {
+                btn.text = "⚠️ Battery restriction हटाओ (एक tap — सुनने के लिए ज़रूरी)"
+                btn.visibility = View.VISIBLE
+            }
+            !autostartDone -> {
+                btn.text = "⚠️ vivo Autostart चालू करो (एक tap — screen बंद पर सुनने के लिए)"
+                btn.visibility = View.VISIBLE
+            }
+            else -> btn.visibility = View.GONE
+        }
+    }
+
     private fun refreshAlwaysOnPanel() {
+        refreshBatteryButton()
         if (!::alwaysOnView.isInitialized) return
         val batteryFree = try {
             getSystemService(PowerManager::class.java)

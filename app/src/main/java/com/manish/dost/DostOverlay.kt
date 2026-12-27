@@ -45,11 +45,20 @@ class DostOverlay(private val context: Context) {
         }
     }
 
-    fun canShow(): Boolean =
-        Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context)
+    // v5.4: overlay OFF by default, truly optional (Manish: system
+    // keeps nagging "display over other apps off karo"). Only shown
+    // if he enables it in Settings; states also show on Home +
+    // notification, so overlay is never required for listening.
+    fun enabledByUser(): Boolean = context
+        .getSharedPreferences("jarvis_always_on", Context.MODE_PRIVATE)
+        .getBoolean("overlay_enabled", false)
+
+    fun canShow(): Boolean = enabledByUser() &&
+        (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context))
 
     fun show() {
-        if (view != null || !canShow()) return
+        if (!canShow()) { if (view != null) hide(); return }
+        if (view != null) return
         handler.post {
             if (view != null) return@post
             try {
