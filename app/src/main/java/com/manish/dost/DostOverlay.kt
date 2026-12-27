@@ -54,10 +54,8 @@ class DostOverlay(private val context: Context) {
             if (view != null) return@post
             try {
                 val size = (56 * context.resources.displayMetrics.density).toInt()
-                val type = if (Build.VERSION.SDK_INT >= 26)
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                else @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
+                // TYPE_APPLICATION_OVERLAY (26+) / TYPE_PHONE (older)
+                val type = if (Build.VERSION.SDK_INT >= 26) 2038 else 2002
                 val lp = WindowManager.LayoutParams(
                     size, size, type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or

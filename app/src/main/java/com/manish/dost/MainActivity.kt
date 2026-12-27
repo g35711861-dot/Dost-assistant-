@@ -247,7 +247,7 @@ class MainActivity : Activity() {
         })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v4.1 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("दोस्त Assistant v4.2 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
@@ -280,7 +280,7 @@ class MainActivity : Activity() {
         statusView.text = AssistantService.lastStatus
         running = AssistantService.isRunning
         hud.active = running
-        // v4.1: every app open/resume re-asserts listening (starting an
+        // v4.2: every app open/resume re-asserts listening (starting an
         // already-running service is harmless; a stale isRunning flag
         // must never leave दोस्त deaf until a circle tap).
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==

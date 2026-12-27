@@ -290,14 +290,8 @@ class CommandProcessor(private val context: Context) {
             when {
                 containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज") ->
                     speakNews(cmd)
-                containsAny(cmd, "मौसम", "weather", "बारिश", "तापमान") -> {
-                    var place = extractName(cmd, listOf("मौसम", "weather", "का", "कैसा है",
-                        "बताओ", "बारिश होगी", "तापमान", "में", "आज"))
-                    if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih"))
-                        place = "Giridih Jharkhand"
-                    openUrl("https://www.google.com/search?q=" +
-                        Uri.encode("$place weather"), "$place का मौसम खोल रहा हूँ")
-                }
+                containsAny(cmd, "मौसम", "weather", "बारिश", "तापमान") ->
+                    speakWeather(cmd)
                 containsAny(cmd, "कितने बजे", "समय", "time") -> {
                     val now = java.text.SimpleDateFormat("h:mm a",
                         Locale("hi", "IN")).format(java.util.Date())
@@ -417,11 +411,24 @@ class CommandProcessor(private val context: Context) {
             }
             containsAny(cmd, "sms", "message भेज", "मैसेज भेज", "संदेश भेज") -> { sendSms(cmd); true }
             containsAny(cmd, "मौसम", "weather", "बारिश होगी", "तापमान", "mausam", "barish", "temperature") -> {
-                var place = extractName(cmd, listOf("मौसम", "weather", "mausam", "का", "ka", "कैसा है", "kaisa hai",
-                    "बताओ", "batao", "बारिश होगी", "barish", "तापमान", "temperature", "in", "में", "आज", "aaj"))
-                if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih")) place = "Giridih Jharkhand"
-                openUrl("https://www.google.com/search?q=" + Uri.encode("$place weather"),
-                    "$place का मौसम खोल रहा हूँ"); true
+                speakWeather(cmd); true
+            }
+            containsAny(cmd, "क्रिकेट", "cricket", "खेल", "sports", "मैच", "match", "score", "स्कोर") -> {
+                speakNews("क्रिकेट खेल खबर"); true
+            }
+            containsAny(cmd, "शेयर", "sensex", "nifty", "सेंसेक्स", "निफ्टी",
+                "सोना", "चांदी", "पेट्रोल", "डीज़ल", "बाज़ार भाव", "बाजार भाव") -> {
+                speakNews(extractObject(cmd) + " भाव खबर"); true
+            }
+            containsAny(cmd, "उदास", "मन नहीं लग", "अकेला", "थक गया", "परेशान") -> {
+                speak("अरे @NAME@, उदास मत हो, मैं हूँ ना आपकी दोस्त! थोड़ा पानी पियो, " +
+                    "आराम करो। चाहो तो गाना चलाऊँ या कोई मज़ेदार बात सुनाऊँ?"); true
+            }
+            containsAny(cmd, "खुश हूँ", "बहुत खुश", "मज़ा आ गया", "मजा आ गया") -> {
+                speak("वाह @NAME@, आपकी खुशी देखकर मुझे भी खुशी हुई! ऐसे ही हँसते रहो दोस्त"); true
+            }
+            containsAny(cmd, "बात करो", "बातें करो", "गपशप", "chat करो") -> {
+                speak("हाँ @NAME@, बोलो ना! आज का दिन कैसा गया? दौड़ हुई, खाना खाया? मैं सुन रही हूँ"); true
             }
             containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज", "khabar", "samachar") -> {
                 if (containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड न्यूज़ channel", "अपना झारखंड न्यूज़ चैनल"))
@@ -583,6 +590,73 @@ class CommandProcessor(private val context: Context) {
     // ---------------- News headlines (v3.3) ----------------
     // Google News RSS (Hindi), scope from Manish's words: बिरनी / गिरिडीह /
     // झारखंड / भारत / दुनिया, or any topic. Speaks top 3-4 headlines.
+
+    /**
+     * Weather spoken aloud (Jarvis-style), not a browser page.
+     * Open-Meteo free API, no key: geocode place (default Giridih),
+     * current temperature + condition + today's rain chance.
+     */
+    private fun speakWeather(cmd: String) {
+        var place = extractObject(cmd, listOf("मौसम", "weather", "mausam",
+            "बारिश", "तापमान", "temperature", "कैसा", "है", "आज", "aaj",
+            "बताओ", "batao", "होगी", "का", "की"))
+        if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih"))
+            place = "Giridih"
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        speak("हाँ @NAME@, $place का मौसम देखती हूँ")
+        Thread {
+            var answer: String? = null
+            try {
+                val geo = httpGet("https://geocoding-api.open-meteo.com/v1/search?name=" +
+                    Uri.encode(place) + "&count=1&language=hi&format=json")
+                val first = geo?.let { JSONObject(it).optJSONArray("results")
+                    ?.optJSONObject(0) }
+                val lat = first?.optDouble("latitude", 24.18) ?: 24.18
+                val lon = first?.optDouble("longitude", 86.30) ?: 86.30
+                val name = first?.optString("name")?.takeIf { it.isNotBlank() } ?: place
+                val fc = httpGet("https://api.open-meteo.com/v1/forecast?latitude=$lat" +
+                    "&longitude=$lon&current=temperature_2m,weather_code" +
+                    "&daily=temperature_2m_max,temperature_2m_min," +
+                    "precipitation_probability_max&timezone=Asia%2FKolkata&forecast_days=1")
+                if (fc != null) {
+                    val root = JSONObject(fc)
+                    val cur = root.optJSONObject("current")
+                    val daily = root.optJSONObject("daily")
+                    val temp = cur?.optDouble("temperature_2m")?.toInt()
+                    val code = cur?.optInt("weather_code", -1) ?: -1
+                    val cond = when (code) {
+                        0 -> "आसमान साफ़ है"
+                        1, 2 -> "हलके बादल हैं"
+                        3 -> "बादल छाए हैं"
+                        45, 48 -> "कोहरा है"
+                        51, 53, 55, 56, 57 -> "हलकी बूंदाबांदी है"
+                        61, 63, 65, 66, 67, 80, 81, 82 -> "बारिश हो रही है"
+                        71, 73, 75, 77, 85, 86 -> "बर्फ़ पड़ रही है"
+                        95, 96, 99 -> "गरज के साथ बारिश है"
+                        else -> "मौसम सामान्य है"
+                    }
+                    val maxT = daily?.optJSONArray("temperature_2m_max")
+                        ?.optDouble(0)?.toInt()
+                    val minT = daily?.optJSONArray("temperature_2m_min")
+                        ?.optDouble(0)?.toInt()
+                    val rain = daily?.optJSONArray("precipitation_probability_max")
+                        ?.optInt(0)
+                    if (temp != null) {
+                        answer = "$name में अभी $temp डिग्री है, $cond।" +
+                            (if (maxT != null && minT != null)
+                                " आज ज़्यादा से ज़्यादा $maxT और कम से कम $minT डिग्री रहेगा।"
+                             else "") +
+                            (if (rain != null) " बारिश का chance $rain percent है।" else "")
+                    }
+                }
+            } catch (t: Throwable) { answer = null }
+            finally { isAnswering = false; answeringSince = 0L }
+            speak(answer ?: if (hasInternet())
+                "दोस्त, मौसम अभी नहीं मिल पाया, थोड़ी देर में फिर पूछो"
+                else "दोस्त, phone में internet नहीं चल रहा, इसलिए मौसम नहीं ला पाई")
+        }.start()
+    }
+
     private fun speakNews(cmd: String) {
         val (query, label) = when {
             containsAny(cmd, "बिरनी", "birni") -> "बिरनी गिरिडीह" to "बिरनी-गिरिडीह"
