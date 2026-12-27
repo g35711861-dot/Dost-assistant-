@@ -68,40 +68,64 @@ class CommandProcessor(private val context: Context) {
             sendSms(cmd); return true
         }
         return when {
-            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट") -> {
-                val on = !containsAny(cmd, "off", "band", "बंद", "बुझा")
+            containsAny(cmd, "back करो", "back kar", "बैक करो", "बैक कर", "पीछे जाओ",
+                "पीछे करो", "वापस जाओ", "go back") -> { navigate("back"); true }
+            containsAny(cmd, "home जाओ", "home screen", "होम जाओ", "होम स्क्रीन",
+                "go home", "घर जाओ") -> { navigate("home"); true }
+            containsAny(cmd, "recent", "रीसेंट", "हाल के app", "हाल के ऐप") -> {
+                navigate("recents"); true
+            }
+            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट", "light on", "light off", "light band", "light chalu") -> {
+                val on = !containsAny(cmd, "off", "band", "बंद", "बुझा", "bujh")
                 setTorch(on); true
             }
-            containsAny(cmd, "lock", "लॉक", "बंद करो phone", "phone बंद", "फ़ोन बंद", "फोन बंद") -> {
+            containsAny(cmd, "lock", "लॉक", "बंद करो phone", "phone बंद", "फ़ोन बंद", "फोन बंद", "phone band karo", "mobile lock") -> {
                 lockPhone(); true
             }
-            containsAny(cmd, "music", "गाना", "म्यूजिक", "संगीत", "song") -> {
+            containsAny(cmd, "music", "गाना", "म्यूजिक", "संगीत", "song", "gana", "gaana", "प्ले करो") &&
+                !containsAny(cmd, "youtube", "यूट्यूब") -> {
                 playMusic(cmd); true
             }
-            containsAny(cmd, "call", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ", "कॉल", "phone karo", "फोन करो") -> {
-                val name = extractName(cmd, listOf("call", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ", "कॉल करो", "कॉल", "phone karo", "फोन करो", "को", "ko"))
-                callContact(name); true
+            containsAny(cmd, "call", "कॉल", "phone लगाओ", "फोन लगाओ", "फ़ोन लगाओ",
+                "phone karo", "फोन करो", "dial", "डायल", "phone lagao", "call karo",
+                "call kar", "बात कराओ", "बात करा") -> {
+                callContact(extractCallName(cmd), raw.trim()); true
             }
-            containsAny(cmd, "खोलो", "open", "kholo", "चालू करो") -> {
-                val name = extractName(cmd, listOf("खोलो", "open", "kholo", "चालू करो", "app", "ऐप"))
+            containsAny(cmd, "खोलो", "open", "kholo", "चालू करो", "khol", "start karo", "launch") -> {
+                val name = extractName(cmd, listOf("खोलो", "open", "kholo", "khol", "चालू करो", "start karo", "launch", "app", "ऐप", "करो", "karo", "please"))
                 openApp(name); true
+            }
+                        containsAny(cmd, "कैसे हो", "क्या हाल", "kaise ho", "kya haal", "how are you") -> {
+                speak("मैं एकदम बढ़िया हूँ मनीष, तुम्हारा दोस्त जो हूँ। तुम बताओ, क्या हाल है, कोई काम है तो बोलो"); true
+            }
+            containsAny(cmd, "धन्यवाद", "thank", "शुक्रिया", "shukriya") -> {
+                speak("अरे इसमें धन्यवाद कैसा मनीष, दोस्त के काम आना ही तो मेरा काम है"); true
+            }
+            containsAny(cmd, "bye", "अलविदा", "फिर मिलेंगे", "बाय") -> {
+                speak("ठीक है मनीष, फिर मिलेंगे। जब काम हो, Hey दोस्त बोल देना, मैं यहीं हूँ"); true
+            }
+            containsAny(cmd, "शुभ प्रभात", "good morning", "सुप्रभात") -> {
+                speak("शुभ प्रभात मनीष! दिन अच्छा जाए तुम्हारा। बताओ, आज क्या काम है"); true
+            }
+            containsAny(cmd, "शुभ रात्रि", "good night", "सो जाओ") -> {
+                speak("शुभ रात्रि मनीष, आराम से सोओ। मैं जागकर सुनता रहूँगा, काम हो तो Hey दोस्त बोल देना"); true
             }
             containsAny(cmd, "help", "मदद", "क्या कर सकते", "क्या-क्या") -> { help(); true }
             containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
-                speak("मैं दोस्त हूँ, मनीष का personal assistant"); true
+                speak("मैं तुम्हारा दोस्त हूँ मनीष, तुम्हारा अपना personal assistant"); true
             }
             containsAny(cmd, "मेरा नाम") -> { speak("आपका नाम मनीष कुमार वर्मा है"); true }
             containsAny(cmd, "joke", "चुटकुला", "हँसाओ", "हंसाओ") -> { joke(); true }
-            containsAny(cmd, "battery", "बैटरी", "चार्ज कितना") -> { battery(); true }
-            containsAny(cmd, "तारीख", "date", "आज कौन सा दिन", "कौन सा दिन") -> {
+            containsAny(cmd, "battery", "बैटरी", "चार्ज कितना", "charge kitna", "battery kitni") -> { battery(); true }
+            containsAny(cmd, "तारीख", "date", "आज कौन सा दिन", "कौन सा दिन", "tarikh", "aaj ka din") -> {
                 val d = java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Locale("hi", "IN")).format(java.util.Date())
                 speak("आज $d है"); true
             }
-            containsAny(cmd, "time", "समय", "कितने बजे") -> {
+            containsAny(cmd, "time", "समय", "कितने बजे", "kitne baje", "samay", "what is the time") -> {
                 val now = java.text.SimpleDateFormat("h:mm a", Locale("hi", "IN")).format(java.util.Date())
                 speak("अभी $now बजे हैं"); true
             }
-            containsAny(cmd, "alarm", "अलार्म") -> { setAlarm(cmd); true }
+            containsAny(cmd, "alarm", "अलार्म", "alaram") -> { setAlarm(cmd); true }
             containsAny(cmd, "timer", "टाइमर", "reminder", "रिमाइंडर", "याद दिला") -> { setTimer(cmd); true }
             containsAny(cmd, "volume", "आवाज़", "आवाज", "sound") -> { volume(cmd); true }
             containsAny(cmd, "brightness", "रोशनी", "चमक") -> { brightness(cmd); true }
@@ -125,13 +149,14 @@ class CommandProcessor(private val context: Context) {
                 true
             }
             containsAny(cmd, "sms", "message भेज", "मैसेज भेज", "संदेश भेज") -> { sendSms(cmd); true }
-            containsAny(cmd, "मौसम", "weather", "बारिश होगी", "तापमान") -> {
-                val place = extractName(cmd, listOf("मौसम", "weather", "का", "कैसा है", "बताओ", "बारिश होगी", "तापमान"))
-                    .ifBlank { "Giridih Jharkhand" }
+            containsAny(cmd, "मौसम", "weather", "बारिश होगी", "तापमान", "mausam", "barish", "temperature") -> {
+                var place = extractName(cmd, listOf("मौसम", "weather", "mausam", "का", "ka", "कैसा है", "kaisa hai",
+                    "बताओ", "batao", "बारिश होगी", "barish", "तापमान", "temperature", "in", "में", "आज", "aaj"))
+                if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih")) place = "Giridih Jharkhand"
                 openUrl("https://www.google.com/search?q=" + Uri.encode("$place weather"),
                     "$place का मौसम खोल रहा हूँ"); true
             }
-            containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज") -> {
+            containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज", "khabar", "samachar") -> {
                 when {
                     containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड") ->
                         openUrl("https://www.youtube.com/@ApnaJharkhandNewsOfficial",
@@ -160,9 +185,9 @@ class CommandProcessor(private val context: Context) {
                 else openUrl("https://translate.google.com/?sl=auto&tl=en&text=" + Uri.encode(q),
                     "$q का अनुवाद खोल रहा हूँ"); true
             }
-            containsAny(cmd, "youtube", "यूट्यूब") -> {
+            containsAny(cmd, "youtube", "यूट्यूब", "you tube") -> {
                 val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
-                    "यूट्यूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो", "खोलो", "play करो", "play"))
+                    "यूट्यूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो", "खोलो", "play करो", "play", "प्ले करो", "प्ले", "पे", "पर", "में"))
                 if (q.isBlank()) openUrl("https://www.youtube.com", "YouTube खोल रहा हूँ")
                 else searchWeb(q, youtube = true); true
             }
@@ -180,7 +205,7 @@ class CommandProcessor(private val context: Context) {
                 val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "search करो", "search", "ढूंढो", "ढूँढो", "देखो"))
                 searchWeb(q, youtube = true); true
             }
-            containsAny(cmd, "search", "google पर", "ढूंढ", "ढूँढ") -> {
+            containsAny(cmd, "search", "google पर", "ढूंढ", "ढूँढ", "dhundo", "google par", "google karo") -> {
                 val q = extractName(cmd, listOf("search करो", "search", "google पर", "google", "ढूंढो", "ढूँढो"))
                 searchWeb(q, youtube = false); true
             }
@@ -196,6 +221,28 @@ class CommandProcessor(private val context: Context) {
         return name.replace(Regex("\\s+"), " ").trim()
     }
 
+    private fun navigate(action: String) {
+        val svc = DostAccessibilityService.instance
+        if (svc == null) {
+            speak("Back और home के लिए Accessibility permission चालू नहीं है, " +
+                "इसलिए ये काम नहीं हो पाया। Settings खोल रहा हूँ, वहाँ दोस्त Assistant को चालू कर दीजिए")
+            try {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {}
+            return
+        }
+        val ok = when (action) {
+            "back" -> svc.goBack()
+            "home" -> svc.goHome()
+            else -> svc.showRecents()
+        }
+        if (ok) speak(when (action) {
+            "back" -> "Back कर दिया"; "home" -> "Home screen पर ले आया"
+            else -> "Recent apps दिखा रहा हूँ" })
+        else speak("ये काम नहीं हो पाया, phone ने back/home action स्वीकार नहीं किया")
+    }
+
     private fun setTorch(on: Boolean) {
         try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -205,7 +252,7 @@ class CommandProcessor(private val context: Context) {
             }
             if (id == null) { speak("इस phone में flashlight नहीं मिली"); return }
             cm.setTorchMode(id, on)
-            speak(if (on) "Flashlight चालू कर दी" else "Flashlight बंद कर दी")
+            speak(if (on) "हो गया दोस्त, flashlight चालू कर दी" else "हो गया दोस्त, flashlight बंद कर दी")
         } catch (e: Exception) {
             speak("Flashlight चालू नहीं हो पाई")
         }
@@ -215,40 +262,184 @@ class CommandProcessor(private val context: Context) {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         val admin = ComponentName(context, DostDeviceAdminReceiver::class.java)
         if (dpm.isAdminActive(admin)) {
-            speak("Phone lock कर रहा हूँ")
+            speak("ठीक है मनीष, phone lock कर रहा हूँ")
             dpm.lockNow()
         } else {
             speak("पहले app में Device Admin permission चालू करो, तभी phone lock होगा")
         }
     }
 
-    private fun callContact(name: String) {
-        if (name.isBlank()) { speak("किसे phone लगाऊँ, नाम बोलो"); return }
+    /** "सतीश वर्मा को call करो" / "सतीश वर्मा के पास call करो" / "call Satish Verma" -> name */
+    private fun extractCallName(cmd: String): String {
+        val fillers = listOf(
+            "के पास", "ke paas", "ke pass", "को", "ko", "पर", "par", "से", "se",
+            "call karo", "call kar do", "call kar", "call", "कॉल करो", "कॉल कर", "कॉल",
+            "phone lagao", "phone laga do", "phone karo", "phone kar", "phone",
+            "फोन लगाओ", "फ़ोन लगाओ", "फोन करो", "फोन", "फ़ोन",
+            "dial karo", "dial", "डायल करो", "डायल",
+            "बात कराओ", "बात करा दो", "बात करा", "lagao", "लगाओ", "karo", "करो",
+            "please", "ज़रा", "जरा", "zara", "मुझे", "mujhe", "my", "mera", "मेरा")
+        var name = " $cmd "
+        for (w in fillers.sortedByDescending { it.length }) name = name.replace(" $w ", " ")
+        return name.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun callContact(name: String, heard: String) {
+        if (name.isBlank()) {
+            speak("किसे call करूँ, नाम बोलिए। जैसे, सतीश वर्मा को call करो"); return
+        }
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
             context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
-            speak("पहले contacts और call की permission दो"); return
+            speak("पहले app में contacts और call की permission दीजिए"); return
         }
-        var number: String? = null
-        var foundName: String? = null
+        val matches = findContacts(name)
+        when {
+            matches.isEmpty() ->
+                speak("मनीष, मैंने सुना, $heard । लेकिन contacts में $name नाम नहीं मिला, इसलिए call नहीं कर पाया। " +
+                    "नाम contacts में जैसा save है, वैसा बोलकर फिर कोशिश कीजिए")
+            matches.size > 1 && matches[0].third - matches[1].third < 15 ->
+                speak("contacts में ${matches[0].first} और ${matches[1].first} दोनों मिले। " +
+                    "किसे call करूँ, पूरा नाम बोलिए")
+            else -> {
+                val (foundName, number, _) = matches[0]
+                speak("ठीक है मनीष, $foundName को call कर रहा हूँ")
+                try {
+                    context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) { speak("Call लग नहीं पाई") }
+            }
+        }
+    }
+
+    /** Fuzzy bilingual contact search: returns (displayName, number, score) best first. */
+    private fun findContacts(name: String): List<Triple<String, String, Int>> {
+        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
+            return emptyList()
+        val queryNorm = normalizeName(name)
+        val queryTokens = queryNorm.split(" ").filter { it.length >= 2 }
+        if (queryTokens.isEmpty()) return emptyList()
+        val scored = mutableListOf<Triple<String, String, Int>>()
+        val seen = mutableSetOf<String>()
         context.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER),
             null, null, null
         )?.use { cursor ->
             while (cursor.moveToNext()) {
                 val display = cursor.getString(0) ?: continue
-                if (display.lowercase(Locale.ROOT).contains(name) || name.contains(display.lowercase(Locale.ROOT))) {
-                    foundName = display
-                    number = cursor.getString(1)
-                    break
-                }
+                val number = cursor.getString(1) ?: continue
+                if (!seen.add(display.lowercase(Locale.ROOT))) continue
+                val score = nameScore(queryNorm, queryTokens, normalizeName(display))
+                if (score >= 45) scored.add(Triple(display, number, score))
             }
         }
-        if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
-        speak("$foundName को phone लगा रहा हूँ")
-        val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        return scored.sortedByDescending { it.third }.take(3)
+    }
+
+    private fun nameScore(queryNorm: String, queryTokens: List<String>, contactNorm: String): Int {
+        if (contactNorm == queryNorm) return 100
+        if (contactNorm.contains(queryNorm) || queryNorm.contains(contactNorm)) return 90
+        val contactTokens = contactNorm.split(" ").filter { it.length >= 2 }
+        var score = 0
+        for (qt in queryTokens) {
+            var best = 0
+            for (ct in contactTokens) {
+                best = maxOf(best, when {
+                    ct == qt -> 40
+                    ct.startsWith(qt) || qt.startsWith(ct) -> 32
+                    levenshtein(qt, ct) <= 1 -> 30
+                    levenshtein(qt, ct) <= 2 && qt.length >= 5 -> 22
+                    else -> 0
+                })
+            }
+            score += best
+        }
+        // Bonus when every query token matched something.
+        if (queryTokens.all { qt -> contactTokens.any { levenshtein(qt, it) <= 2 || it.startsWith(qt) } })
+            score += 10
+        return minOf(score, 95)
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val cur = IntArray(b.length + 1); cur[0] = i
+            for (j in 1..b.length) {
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1,
+                    prev[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+            }
+            prev = cur
+        }
+        return prev[b.length]
+    }
+
+    /**
+     * Normalize a name for matching across scripts:
+     * Devanagari -> roman transliteration, then spelling folding
+     * (सतीश/Satish/Sateesh, वर्मा/Verma/Warma, शर्मा/Sharma all match).
+     */
+    private fun normalizeName(raw: String): String {
+        var s = raw.lowercase(Locale.ROOT).trim()
+        val dict = mapOf(
+            "सतीश" to "satish", "वर्मा" to "verma", "शर्मा" to "sharma",
+            "मम्मी" to "mummy", "माँ" to "maa", "मां" to "maa", "पापा" to "papa",
+            "भाई" to "bhai", "बहन" to "behen", "दोस्त" to "dost",
+            "कुमार" to "kumar", "सिंह" to "singh", "यादव" to "yadav",
+            "महतो" to "mahto", "देवी" to "devi", "प्रसाद" to "prasad")
+        for ((k, v) in dict) s = s.replace(k, " $v ")
+        s = transliterate(s)
+        s = s.replace(Regex("[^a-z ]"), " ")
+        // Spelling folding so Hindi/English variants collide.
+        s = s.replace("ee", "i").replace("oo", "u").replace("aa", "a")
+            .replace("ph", "f").replace("w", "v").replace("z", "j")
+            .replace("chh", "ch").replace("kh", "k").replace("gh", "g")
+            .replace("bh", "b").replace("dh", "d").replace("th", "t")
+            .replace("sh", "s")
+        s = Regex("(.)\\1+").replace(s, "$1") // collapse double letters
+        return s.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** Simple Devanagari -> roman transliteration (good enough for names). */
+    private fun transliterate(s: String): String {
+        val vowels = mapOf('अ' to "a", 'आ' to "aa", 'इ' to "i", 'ई' to "ee",
+            'उ' to "u", 'ऊ' to "oo", 'ए' to "e", 'ऐ' to "ai", 'ओ' to "o", 'औ' to "au")
+        val matras = mapOf('ा' to "aa", 'ि' to "i", 'ी' to "ee", 'ु' to "u",
+            'ू' to "oo", 'े' to "e", 'ै' to "ai", 'ो' to "o", 'ौ' to "au",
+            'ं' to "n", 'ँ' to "n", 'ः' to "h")
+        val cons = mapOf(
+            'क' to "k", 'ख' to "kh", 'ग' to "g", 'घ' to "gh", 'ङ' to "ng",
+            'च' to "ch", 'छ' to "chh", 'ज' to "j", 'झ' to "jh", 'ञ' to "ny",
+            'ट' to "t", 'ठ' to "th", 'ड' to "d", 'ढ' to "dh", 'ण' to "n",
+            'त' to "t", 'थ' to "th", 'द' to "d", 'ध' to "dh", 'न' to "n",
+            'प' to "p", 'फ' to "ph", 'ब' to "b", 'भ' to "bh", 'म' to "m",
+            'य' to "y", 'र' to "r", 'ल' to "l", 'व' to "v", 'श' to "sh",
+            'ष' to "sh", 'स' to "s", 'ह' to "h")
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            when {
+                cons.containsKey(c) -> {
+                    out.append(cons[c])
+                    val next = s.getOrNull(i + 1)
+                    when {
+                        next == '्' -> i++ // halant: no inherent vowel
+                        next != null && matras.containsKey(next) -> { out.append(matras[next]); i++ }
+                        else -> out.append("a")
+                    }
+                }
+                vowels.containsKey(c) -> out.append(vowels[c])
+                matras.containsKey(c) -> out.append(matras[c])
+                c == '्' || c == '़' -> { }
+                else -> out.append(c)
+            }
+            i++
+        }
+        return out.toString()
     }
 
     private fun openApp(name: String) {
@@ -256,8 +447,16 @@ class CommandProcessor(private val context: Context) {
         val pm = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(launcher, 0)
+        val appDict = mapOf("व्हाट्सएप" to "whatsapp", "यूट्यूब" to "youtube",
+            "फेसबुक" to "facebook", "इंस्टाग्राम" to "instagram", "कैमरा" to "camera",
+            "गैलरी" to "gallery", "फोन" to "phone", "सेटिंग" to "settings")
+        var query = name
+        for ((k, v) in appDict) query = query.replace(k, v)
+        val qNorm = normalizeName(query)
         val match = apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase(Locale.ROOT).contains(name)
+            val label = it.loadLabel(pm).toString().lowercase(Locale.ROOT)
+            label.contains(query) || normalizeName(label).contains(qNorm) ||
+                qNorm.split(" ").any { t -> t.length >= 3 && normalizeName(label).contains(t) }
         }
         if (match == null) { speak("$name नाम का app नहीं मिला"); return }
         val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
@@ -465,18 +664,7 @@ class CommandProcessor(private val context: Context) {
         } catch (e: Exception) { speak("Message भेज नहीं पाया") }
     }
 
-    private fun findContactNumber(name: String): String? {
-        if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
-            null, null, null
-        )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                val display = cursor.getString(0) ?: continue
-                if (display.lowercase(Locale.ROOT).contains(name)) return cursor.getString(1)
-            }
-        }
-        return null
-    }
+    private fun findContactNumber(name: String): String? =
+        findContacts(name).firstOrNull()?.second
+
 }

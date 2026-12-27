@@ -62,3 +62,15 @@ App खोलकर बटन दबाते जाओ:
 - Kotlin, कोई external library नहीं, कोई API key नहीं — सारे commands fixed हैं।
 - Build: GitHub Actions (`.github/workflows/android.yml`) हर push पर debug APK बनाकर artifact में डालता है।
 - Local build: JDK 17 + Android SDK के साथ `gradle :app:assembleDebug`
+
+## v3.0 (27 Dec 2026)
+- Hands-free wake word: continuous offline Vosk Hindi recognition
+  (vosk-model-small-hi-0.22 downloaded in CI, bundled in APK ~55 MB).
+  One steady mic stream — no on/off cycling. Say "Hey दोस्त" + command.
+- One task at a time: busy state ignores new wake words until the task
+  finishes or the failure reason is spoken; no next-task prompts.
+- Every failure speaks the reason in friendly Hindi.
+- Back/Home/Recents via Accessibility service (enable once in Settings).
+- Hindi/English/Hinglish command parsing, fuzzy bilingual contact matching.
+- Fixed debug keystore (base64 in repo) so updates install over old app.
+  Note: v3 signature differs from v2, so one last uninstall of v2 is needed.

@@ -6,70 +6,129 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.widget.Toast
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import java.io.IOException
 import java.util.Locale
 
+/**
+ * v3 hands-free wake word, NO mic cycling:
+ * One continuous offline Vosk (Hindi model) AudioRecord stream runs in this
+ * foreground service. The mic never turns on/off in a loop — it is one steady
+ * stream. When "Hey दोस्त / दोस्त" is heard, the rest of the sentence (or the
+ * next sentence within 10s) is taken as the command, executed, and the result
+ * — or the exact reason for failure — is spoken back in Hindi.
+ * While दोस्त itself is speaking, recognition is paused so it does not hear
+ * its own voice, then resumed. Works offline; no internet needed to listen.
+ */
 class AssistantService : Service(), RecognitionListener {
-    private var recognizer: SpeechRecognizer? = null
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
     private lateinit var processor: CommandProcessor
     private val handler = Handler(Looper.getMainLooper())
-    private var listening = false
     private var destroyed = false
-    private var consecutiveErrors = 0
-    private var lastHandledText = ""
-    private var lastHandledAt = 0L
-    private var partialHandled = false
-    private val restartRunnable = Runnable { startListening() }
+    private var awaitingCommandUntil = 0L
+    @Volatile private var busyUntil = 0L  // one task at a time
+    private var lastCommandText = ""
+    private var lastCommandAt = 0L
+    private val resumeRunnable = Runnable {
+        if (!destroyed) {
+            try { speechService?.setPause(false) } catch (e: Exception) {}
+            // Silently back to wake listening. No spoken prompt for next task.
+            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         processor = CommandProcessor(this)
-        startForeground(NOTIFICATION_ID, buildNotification("सुन रहा हूँ — बोलिए"))
-        setStatus("🎧 सुन रहा हूँ… बोलिए: flashlight on करो")
-        processor.speak("दोस्त चालू हो गया, बोलिए")
+        startForeground(NOTIFICATION_ID, buildNotification("दोस्त तैयार हो रहा है…"))
+        setStatus("⏳ दोस्त तैयार हो रहा है (पहली बार थोड़ा समय लगेगा)…")
+        // Unpack bundled Hindi model from assets, then start continuous listening.
+        StorageService.unpack(this, "model-hi", "model",
+            { unpacked: Model ->
+                model = unpacked
+                if (!destroyed) startListening()
+            },
+            { exception: IOException ->
+                val msg = "⚠️ Voice model तैयार नहीं हो पाया: ${exception.message}"
+                setStatus(msg)
+                processor.speak("माफ़ कीजिए, voice model तैयार नहीं हो पाया, इसलिए मैं सुन नहीं पाऊँगा")
+            })
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
-        startListening(); return START_STICKY
+        return START_STICKY
     }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onDestroy() {
-        destroyed = true; listening = false
+        destroyed = true
         handler.removeCallbacksAndMessages(null)
-        try { recognizer?.cancel() } catch (e: Exception) {}
-        recognizer?.destroy(); processor.shutdown()
-        setStatus("⏹ दोस्त बंद है — बीच वाले गोले को दबाकर चालू करें")
+        try { speechService?.stop() } catch (e: Exception) {}
+        try { speechService?.shutdown() } catch (e: Exception) {}
+        speechService = null
+        try { model?.close() } catch (e: Exception) {}
+        processor.shutdown()
+        setStatus("⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए", notify = false)
         super.onDestroy()
     }
 
-    private fun setStatus(text: String) {
+    private fun startListening() {
+        val m = model ?: return
+        try {
+            val recognizer = Recognizer(m, 16000.0f)
+            speechService = SpeechService(recognizer, 16000.0f)
+            speechService?.startListening(this)
+            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+            processor.speak("हो गया मनीष, तुम्हारा दोस्त चालू हो गया। Hey दोस्त बोलकर काम बोल देना")
+            pauseWhileSpeaking(3500)
+        } catch (e: Exception) {
+            setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message}")
+            processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
+        }
+    }
+
+    /** Pause recognition while TTS speaks so दोस्त doesn't hear itself. */
+    private fun pauseWhileSpeaking(ms: Long) {
+        busyUntil = System.currentTimeMillis() + ms
+        try { speechService?.setPause(true) } catch (e: Exception) {}
+        handler.removeCallbacks(resumeRunnable)
+        handler.postDelayed(resumeRunnable, ms)
+    }
+
+    private fun setStatus(text: String, notify: Boolean = true) {
         lastStatus = text
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, text))
-        try {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification(text))
-        } catch (e: Exception) {}
+        if (notify && !destroyed) {
+            try {
+                getSystemService(NotificationManager::class.java)
+                    .notify(NOTIFICATION_ID, buildNotification(text))
+            } catch (e: Exception) {}
+        }
     }
 
     private fun buildNotification(text: String): Notification {
         val channelId = "dost_listening"
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channelId, "दोस्त सुन रहा है", NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(channelId, "दोस्त Assistant", NotificationManager.IMPORTANCE_LOW))
         val openApp = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1,
             Intent(this, AssistantService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channelId)
-            .setContentTitle("दोस्त Assistant").setContentText(text)
+            .setContentTitle("दोस्त Assistant — सुन रहा है").setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openApp)
@@ -77,144 +136,115 @@ class AssistantService : Service(), RecognitionListener {
             .setOngoing(true).build()
     }
 
-    private fun newRecognizer() {
-        try { recognizer?.destroy() } catch (e: Exception) {}
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
-            it.setRecognitionListener(this)
+    private val wakeWords = listOf("हे दोस्त", "हेलो दोस्त", "ए दोस्त", "ओ दोस्त",
+        "hey dost", "hello dost", "दोस्तों", "दोस्त", "dost")
+
+    /** Text after the wake word, or null if no wake word present. */
+    private fun afterWake(text: String): String? {
+        val lower = text.lowercase(Locale.ROOT)
+        for (w in wakeWords) {
+            val idx = lower.indexOf(w)
+            if (idx >= 0) return lower.substring(idx + w.length).trim()
         }
+        return null
     }
 
-    private fun startListening() {
-        if (destroyed || listening) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            setStatus("⚠️ इस phone में voice recognition उपलब्ध नहीं है")
-            processor.speak("इस phone में voice recognition उपलब्ध नहीं है"); return
-        }
-        if (recognizer == null) newRecognizer()
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-            // Longer windows so a normal pause does not kill the session / flicker the mic.
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8000L)
-        }
-        try {
-            partialHandled = false; listening = true
-            recognizer?.startListening(intent)
-        } catch (e: Exception) {
-            listening = false; newRecognizer(); scheduleRestart(3000)
-        }
-    }
-
-    private fun scheduleRestart(delayMs: Long) {
-        if (destroyed) return
-        handler.removeCallbacks(restartRunnable)
-        handler.postDelayed(restartRunnable, delayMs)
-    }
-
-    private fun hasWake(lower: String) = listOf(
-        "दोस्त", "दोस्तो", "dost", "dosto", "दोस्ता", "हे दोस्त", "hey dost", "hello dost", "हेलो दोस्त"
-    ).any { lower.contains(it) }
-
-    private fun stripWake(lower: String): String {
-        var s = lower
-        for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त", "दोस्तो", "दोस्त", "dosto", "dost", "hey", "हे"))
-            s = s.replace(w, " ")
-        return s.replace(Regex("\\s+"), " ").trim()
-    }
-
-    /** Returns true if handled. Commands work with OR without wake word (manually started). */
-    private fun onHeard(text: String): Boolean {
-        val clean = text.trim(); if (clean.isBlank()) return false
+    private fun executeCommand(command: String, heardFull: String) {
         val now = System.currentTimeMillis()
-        if (clean.lowercase(Locale.ROOT) == lastHandledText && now - lastHandledAt < 5000) return true
-        setStatus("👂 सुना: “$clean”")
-        Toast.makeText(this, "सुना: $clean", Toast.LENGTH_SHORT).show()
-        val lower = clean.lowercase(Locale.ROOT)
-        val rest = stripWake(lower)
-        if (hasWake(lower) && rest.length < 3) {
-            lastHandledText = lower; lastHandledAt = now
-            processor.speak("हाँ मनीष, बोलिए"); setStatus("🎧 हाँ, बोलिए…"); return true
+        if (command == lastCommandText && now - lastCommandAt < 4000) return
+        lastCommandText = command; lastCommandAt = now
+        setStatus("👂 सुना: “$heardFull”\n▶ काम: $command")
+        Toast.makeText(this, "सुना: $heardFull", Toast.LENGTH_SHORT).show()
+        pauseWhileSpeaking(4500)
+        val handled = try {
+            processor.handle(command)
+        } catch (e: Exception) {
+            processor.speak("ये काम नहीं हो पाया, क्योंकि ${e.message ?: "कोई दिक्कत आ गई"}")
+            true
         }
-        val handled = processor.handle(clean)
-        if (handled) { lastHandledText = lower; lastHandledAt = now; return true }
-        if (hasWake(lower)) {
-            lastHandledText = lower; lastHandledAt = now
-            processor.speak("समझ नहीं आया। Flashlight, phone lock, call या app खोलने को बोलिए")
-            setStatus("❓ समझ नहीं आया: “$clean”")
-            return true
+        if (!handled) {
+            // Always speak WHY it could not be done.
+            processor.speak("मैंने सुना, $heardFull । ये काम समझ नहीं आया, इसलिए नहीं कर पाया। " +
+                "ऐसे बोलिए: Hey दोस्त, सतीश वर्मा को call करो। या, Hey दोस्त, YouTube पे गाना play करो")
+            setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
         }
-        setStatus("🎧 सुन रहा हूँ… (सुना था: “$clean”)")
-        return false
     }
 
-    override fun onResults(results: Bundle?) {
-        listening = false; consecutiveErrors = 0
-        val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        var handled = partialHandled
-        if (!handled && texts != null) {
-            for (t in texts) { if (onHeard(t)) { handled = true; break } }
-        }
-        // Wait while TTS speaks so the mic does not hear its own reply.
-        scheduleRestart(if (handled) 3500 else 1200)
-    }
-
-    override fun onPartialResults(partialResults: Bundle?) {
-        if (partialHandled) return
-        val texts = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
-        val t = texts.firstOrNull()?.trim().orEmpty()
-        if (t.length >= 4) setStatus("👂 सुन रहा हूँ: “$t”")
-        // Act early only on a clear wake+command partial.
-        val lower = t.lowercase(Locale.ROOT)
-        if (hasWake(lower) && stripWake(lower).length >= 4) {
-            if (onHeard(t)) {
-                partialHandled = true
-                try { recognizer?.cancel() } catch (e: Exception) {}
-                listening = false; scheduleRestart(3500)
+    private fun onHeardText(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank() || destroyed) return
+        // One task at a time: while executing/speaking result or failure
+        // reason, ignore new wake words. No prompt until this task is done.
+        if (System.currentTimeMillis() < busyUntil) return
+        val now = System.currentTimeMillis()
+        val rest = afterWake(clean)
+        when {
+            rest != null && rest.length >= 3 -> {
+                awaitingCommandUntil = 0
+                executeCommand(rest, clean)
+            }
+            rest != null -> {
+                // Only "Hey दोस्त" heard — next sentence is the command.
+                awaitingCommandUntil = now + 10000
+                setStatus("🎧 हाँ मनीष, बोलिए… (10 second में काम बोलिए)")
+                processor.speak("हाँ मनीष, मैं सुन रहा हूँ, बोलो दोस्त")
+                pauseWhileSpeaking(2000)
+            }
+            now < awaitingCommandUntil -> {
+                awaitingCommandUntil = 0
+                executeCommand(clean.lowercase(Locale.ROOT), clean)
+            }
+            else -> {
+                // Background speech without wake word: ignore, keep listening.
+                setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
             }
         }
     }
 
-    override fun onError(error: Int) {
-        listening = false
-        if (partialHandled) { scheduleRestart(3500); return }
-        consecutiveErrors++
-        val base = when (error) {
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                setStatus("⚠️ Mic permission नहीं है — app में permission दो"); 8000L
+    override fun onPartialResult(hypothesis: String?) {
+        if (hypothesis.isNullOrBlank()) return
+        try {
+            val partial = JSONObject(hypothesis).optString("partial").trim()
+            if (partial.length >= 3 && afterWake(partial) != null) {
+                setStatus("👂 सुन रहा हूँ: “$partial”")
             }
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
-                newRecognizer(); 3000L
-            }
-            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-            SpeechRecognizer.ERROR_SERVER -> {
-                setStatus("⚠️ Network धीमा है, फिर कोशिश कर रहा हूँ…"); 5000L
-            }
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 2500L
-            else -> 3000L
-        }
-        // Backoff grows with repeated errors (max ~15s) — no rapid mic flicker.
-        val delay = minOf(base + (consecutiveErrors - 1) * 1500L, 15000L)
-        scheduleRestart(delay)
+        } catch (e: Exception) {}
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { setStatus("🎧 सुन रहा हूँ… बोलिए") }
-    override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
-    override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEndOfSpeech() {}
-    override fun onEvent(eventType: Int, params: Bundle?) {}
+    override fun onResult(hypothesis: String?) {
+        if (hypothesis.isNullOrBlank()) return
+        try {
+            onHeardText(JSONObject(hypothesis).optString("text"))
+        } catch (e: Exception) {}
+    }
+
+    override fun onFinalResult(hypothesis: String?) = onResult(hypothesis)
+
+    override fun onError(exception: Exception?) {
+        val msg = exception?.message ?: "unknown"
+        setStatus("⚠️ सुनने में दिक्कत: $msg — फिर से चालू करने की कोशिश कर रहा हूँ")
+        processor.speak("सुनने में दिक्कत आ गई है। App खोलकर दोस्त को बंद करके फिर चालू कीजिए")
+        // One restart attempt after a pause; not a rapid loop.
+        handler.postDelayed({
+            if (!destroyed) {
+                try { speechService?.stop() } catch (e: Exception) {}
+                speechService = null
+                startListening()
+            }
+        }, 5000)
+    }
+
+    override fun onTimeout() {
+        setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+    }
 
     companion object {
         const val ACTION_STOP = "com.manish.dost.STOP"
         const val ACTION_STATUS = "com.manish.dost.STATUS"
         const val EXTRA_STATUS = "status"
-        @Volatile var lastStatus: String = "⏹ दोस्त बंद है — बीच वाले गोले को दबाकर चालू करें"
+        const val EXTRA_CONTINUOUS = "continuous"
+        @Volatile var lastStatus: String =
+            "⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए"
         private const val NOTIFICATION_ID = 1001
     }
 }

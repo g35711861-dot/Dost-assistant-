@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">दोस्त Assistant</string>
     <string name="device_admin_description">Phone lock command ke liye</string>
+    <string name="accessibility_description">Hey दोस्त, back करो / home जाओ voice command ke liye. Screen content nahi padhta.</string>
 </resources>

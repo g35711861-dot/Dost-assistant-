@@ -94,7 +94,7 @@ class HudView(context: Context) : View(context) {
         paint.textSize = r * 0.30f
         canvas.drawText("🎙", cx, cy + r * 0.02f, paint)
         paint.textSize = r * 0.11f; paint.color = cyan
-        canvas.drawText(if (active) "सुन रहा हूँ" else "दबाकर चालू करें", cx, cy + r * 0.24f, paint)
+        canvas.drawText(if (active) "सुन रहा हूँ" else "चालू करने को दबाओ", cx, cy + r * 0.24f, paint)
     }
 }
 
@@ -141,7 +141,7 @@ class MainActivity : Activity() {
         layout.addView(label("◈ दोस्त  JARVIS ◈", 30f, cyan).apply {
             typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f
         })
-        layout.addView(label("बोलिए — wake word ज़रूरी नहीं, सीधे command भी चलेगा", 15f,
+        layout.addView(label("एक बार चालू करो, फिर दबाना नहीं पड़ेगा — बस बोलो: Hey दोस्त, काम बोलो", 15f,
             Color.parseColor("#A5F3FC")))
 
         hud = HudView(this).apply {
@@ -189,15 +189,19 @@ class MainActivity : Activity() {
         layout.addView(chips)
 
         layout.addView(label(
-            "उदाहरण: “flashlight on करो” • “WhatsApp खोलो” • “कितने बजे हैं”\n" +
-            "या “Hey दोस्त, मम्मी को phone लगाओ”", 15f, Color.parseColor("#A5F3FC")))
+"उदाहरण: “Hey दोस्त, YouTube पे गाना play करो”\n" +
+            "“Hey दोस्त, सतीश वर्मा को call करो” • “Hey दोस्त, back करो”", 15f, Color.parseColor("#A5F3FC")))
 
         layout.addView(hudButton("1. Mic, Contacts, Call permission दो") { requestPermissions() })
         layout.addView(hudButton("2. Phone lock के लिए Device Admin चालू करो") { enableDeviceAdmin() })
         layout.addView(hudButton("3. Battery restriction हटाओ (background के लिए)") { requestBatteryExemption() })
-        layout.addView(hudButton("▶ सुनना शुरू करो") { startAssistant() })
-        layout.addView(hudButton("⏹ सुनना बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v2.0 • Jarvis HUD", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(hudButton("4. Back/Home के लिए Accessibility चालू करो") {
+            try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            catch (e: Exception) { toast("Settings > Accessibility में दोस्त Assistant चालू करो") }
+        })
+        layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
+        layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
+        layout.addView(label("दोस्त Assistant v3.0 • Jarvis HUD • offline Hindi voice", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
     }
@@ -256,8 +260,8 @@ class MainActivity : Activity() {
         val intent = Intent(this, AssistantService::class.java)
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
         running = true; hud.active = true
-        statusView.text = "🎧 सुन रहा हूँ… बोलिए: flashlight on करो"
-        toast("दोस्त सुन रहा है — बोलिए")
+        statusView.text = "⏳ दोस्त तैयार हो रहा है… फिर Hey दोस्त बोलकर काम बोलिए"
+        toast("दोस्त चालू हो रहा है — Hey दोस्त बोलकर काम बोलिए")
     }
 
     private fun stopAssistant() {
