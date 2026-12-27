@@ -279,6 +279,10 @@ class CommandProcessor(private val context: Context) {
             handleAlarmTimer(rebuilt); return true
         }
         if (isHelpIntent(cmd)) { help(); return true }
+        // v4.3 brain: calculator / unit / date / notes / dictionary /
+        // alarm-delete BEFORE question routing ("दो into दो कितना होता
+        // है" is maths, not a web question; "alarm हटा दो" is delete).
+        if (handleBrain(cmd)) return true
         if (isAlarmTimerIntent(cmd)) { handleAlarmTimer(cmd); return true }
         if (handleSearchPlay(cmd)) return true
         // v3.9 HARD RULE (Manish phone test): a question is NEVER a call.
@@ -315,6 +319,9 @@ class CommandProcessor(private val context: Context) {
         }
         // Fuzzy intent (v3.3): 1-2 words misheard should still work, like
         // Google Assistant. Keyword spotting + ignore garbage/filler words.
+        // Study/topic phrases without question words ("न्यूटन का नियम",
+        // "रोशनी की गति") are questions, never device commands.
+        if (isStudyTopic(cmd)) { answerQuestion(cmd); return true }
         fuzzyIntent(cmd)?.let { return it }
         return when {
             containsAny(cmd, "back करो", "back kar", "बैक करो", "बैक कर", "पीछे जाओ",
@@ -735,31 +742,153 @@ class CommandProcessor(private val context: Context) {
     // English Wikipedia. Answer is 1-2 short sentences. Errors are ONE
     // short sentence, never an examples lecture (Manish, 27 Dec 2026).
 
+    /** Study topics (class 10/11/12): physics/chemistry/maths/biology/
+     *  history/geography words. These are questions even without क्या. */
+    private fun isStudyTopic(cmd: String): Boolean = containsAny(cmd,
+        "नियम", "सिद्धांत", "सूत्र", "परिभाषा", "समझाओ", "समझाइए",
+        "physics", "भौतिक", "chemistry", "रसायन", "biology", "जीव विज्ञान",
+        "गणित", "maths", "math", "इतिहास", "history", "भूगोल", "geography",
+        "अध्याय", "chapter", "कक्षा", "class 10", "class 11", "class 12",
+        "दसवीं", "ग्यारहवीं", "बारहवीं", "वेग", "त्वरण", "बल ", "ऊर्जा",
+        "परमाणु", "कोशिका", "प्रकाश संश्लेषण", "त्रिभुज", "समीकरण",
+        "formula", "definition", "explain", "न्यूटन", "newton", "ओम का",
+        "गुरुत्वाकर्षण", "विद्युत", "चुंबक", "अम्ल", "क्षार", "तत्व",
+        "यौगिक", "विकासवाद", "संविधान", "मौलिक अधिकार")
+
     private fun answerQuestion(cmd: String) {
         val q = cmd.trim()
         if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
         offlineAnswer(q)?.let { speak(it); return }
+        studyAnswer(q)?.let { speak(it); return }
+        val study = isStudyTopic(q) || containsAny(q, "क्यों होता", "कैसे होता",
+            "कैसे काम करता", "फर्क", "अंतर")
         isAnswering = true; answeringSince = System.currentTimeMillis()
         speak("हाँ @NAME@, एक मिनट, अभी बताती हूँ!")
         Thread {
             var answer: String? = null
             try {
                 // Many fallbacks + retry: answer MUST come (Manish:
-                // "बताना ही होगा, ये नहीं कि नहीं बता पाऊंगा").
+                // "बताना ही होगा, ये नहीं कि नहीं बता पाऊंगा"). Study
+                // questions get a longer spoken answer (5 sentences).
                 val topic = cleanQuestion(q)
-                answer = wikiAnswer("hi", topic)
-                    ?: wikiAnswer("hi", q)
-                    ?: duckAnswer(q)
-                    ?: wikiAnswer("en", topic)
+                val sentences = if (study) 5 else 2
+                val maxChars = if (study) 650 else 240
+                answer = wikiAnswer("hi", topic, sentences, maxChars)
+                    ?: wikiAnswer("hi", q, sentences, maxChars)
+                    ?: duckAnswer(q, maxChars)
+                    ?: duckLiteAnswer(q, maxChars)
+                    ?: wikiAnswer("en", topic, sentences, maxChars)
                     ?: googleSnippet(q)
-                    ?: wikiAnswer("hi", topic) // one retry (net hiccup)
+                    ?: wikiAnswer("hi", topic, sentences, maxChars)
             } catch (t: Throwable) { answer = null }
             finally { isAnswering = false; answeringSince = 0L }
-            // ALWAYS speak something — never silence.
-            speak(answer ?: if (hasInternet())
-                "दोस्त, इसका जवाब अभी नहीं मिला, दूसरे शब्दों में पूछो"
-                else "दोस्त, phone में internet नहीं चल रहा, इसलिए जवाब नहीं ला पाई")
+            // ALWAYS speak something — never silence, never a bare
+            // "समझ नहीं आया" for a real question.
+            if (answer != null) speak(answer)
+            else if (!hasInternet())
+                speak("दोस्त, phone में internet नहीं चल रहा, इसलिए जवाब नहीं ला पाई")
+            else {
+                speak("दोस्त, बोलकर जवाब नहीं मिला, screen पर search खोल दिया है, वहाँ जवाब दिखेगा")
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://www.google.com/search?q=" +
+                            Uri.encode(q) + "&hl=hi"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {}
+            }
         }.start()
+    }
+
+    /** Offline study answers: common class 10/11/12 formulas and
+     *  definitions, instant even without internet. */
+    private fun studyAnswer(q: String): String? {
+        val table = listOf(
+            listOf("न्यूटन का पहला", "न्यूटन का प्रथम", "जड़त्व") to
+                "न्यूटन का पहला नियम: कोई वस्तु अपनी अवस्था में तब तक रहती है जब तक उस पर बाहरी बल न लगे। इसे जड़त्व का नियम भी कहते हैं।",
+            listOf("न्यूटन का दूसरा", "न्यूटन का द्वितीय") to
+                "न्यूटन का दूसरा नियम: बल बराबर द्रव्यमान गुणा त्वरण, यानी F बराबर m गुणा a।",
+            listOf("न्यूटन का तीसरा", "न्यूटन का तृतीय", "क्रिया प्रतिक्रिया") to
+                "न्यूटन का तीसरा नियम: हर क्रिया के बराबर और विपरीत दिशा में प्रतिक्रिया होती है।",
+            listOf("ओम का नियम", "ohm") to
+                "ओम का नियम: वोल्टेज बराबर धारा गुणा प्रतिरोध, यानी V बराबर I गुणा R।",
+            listOf("प्रकाश की गति", "रोशनी की गति", "light की speed") to
+                "प्रकाश की गति निर्वात में 3 लाख किलोमीटर प्रति सेकंड होती है।",
+            listOf("ध्वनि की गति", "आवाज़ की गति", "आवाज की गति", "sound की speed") to
+                "हवा में ध्वनि की गति करीब 343 मीटर प्रति सेकंड होती है।",
+            listOf("पाइथागोरस") to
+                "पाइथागोरस प्रमेय: समकोण त्रिभुज में कर्ण का वर्ग बराबर बाकी दो भुजाओं के वर्गों का योग होता है।",
+            listOf("वृत्त का क्षेत्रफल") to
+                "वृत्त का क्षेत्रफल बराबर पाई गुणा त्रिज्या का वर्ग होता है।",
+            listOf("वृत्त की परिधि") to
+                "वृत्त की परिधि बराबर 2 गुणा पाई गुणा त्रिज्या होती है।",
+            listOf("त्रिभुज का क्षेत्रफल") to
+                "त्रिभुज का क्षेत्रफल बराबर आधा गुणा आधार गुणा ऊँचाई होता है।",
+            listOf("त्रिभुज के कोण") to
+                "त्रिभुज के तीनों कोणों का योग 180 डिग्री होता है।",
+            listOf("साधारण ब्याज") to
+                "साधारण ब्याज बराबर मूलधन गुणा दर गुणा समय भाग 100 होता है।",
+            listOf("चक्रवृद्धि ब्याज") to
+                "चक्रवृद्धि ब्याज में हर साल ब्याज मूलधन में जुड़ जाता है, इसलिए अगले साल ब्याज बढ़े हुए धन पर लगता है।",
+            listOf("गति का सूत्र", "चाल का सूत्र", "वेग का सूत्र") to
+                "चाल बराबर दूरी भाग समय होती है।",
+            listOf("घनत्व") to
+                "घनत्व बराबर द्रव्यमान भाग आयतन होता है। पानी का घनत्व 1000 किलोग्राम प्रति घन मीटर है।",
+            listOf("दाब का सूत्र", "दाब क्या") to
+                "दाब बराबर बल भाग क्षेत्रफल होता है, इसकी इकाई पास्कल है।",
+            listOf("कार्य का सूत्र", "कार्य क्या") to
+                "कार्य बराबर बल गुणा विस्थापन होता है, इसकी इकाई जूल है।",
+            listOf("शक्ति का सूत्र", "शक्ति क्या") to
+                "शक्ति बराबर कार्य भाग समय होती है, इसकी इकाई वाट है।",
+            listOf("गतिज ऊर्जा") to
+                "गतिज ऊर्जा बराबर आधा गुणा द्रव्यमान गुणा वेग का वर्ग होती है।",
+            listOf("स्थितिज ऊर्जा") to
+                "स्थितिज ऊर्जा बराबर द्रव्यमान गुणा गुरुत्वीय त्वरण गुणा ऊँचाई होती है।",
+            listOf("गुरुत्वाकर्षण") to
+                "गुरुत्वाकर्षण वह बल है जिससे पृथ्वी हर वस्तु को अपनी ओर खींचती है। गुरुत्वीय त्वरण करीब 9.8 मीटर प्रति सेकंड वर्ग है।",
+            listOf("परावर्तन") to
+                "प्रकाश का किसी सतह से टकराकर वापस लौटना परावर्तन कहलाता है। आपतन कोण बराबर परावर्तन कोण होता है।",
+            listOf("अपवर्तन") to
+                "प्रकाश का एक माध्यम से दूसरे माध्यम में जाते समय मुड़ना अपवर्तन कहलाता है, जैसे पानी में डूबी छड़ टेढ़ी दिखती है।",
+            listOf("अम्ल क्या", "अम्ल की परिभाषा") to
+                "अम्ल वह पदार्थ है जिसका pH 7 से कम होता है और जो नीले लिटमस को लाल कर देता है, जैसे नींबू का रस।",
+            listOf("क्षार क्या", "क्षार की परिभाषा") to
+                "क्षार वह पदार्थ है जिसका pH 7 से ज़्यादा होता है और जो लाल लिटमस को नीला कर देता है, जैसे साबुन।",
+            listOf("ph क्या", "पीएच") to
+                "pH पैमाना 0 से 14 तक होता है। 7 से कम अम्लीय, 7 उदासीन और 7 से ज़्यादा क्षारीय होता है।",
+            listOf("परमाणु क्या", "परमाणु की परिभाषा") to
+                "परमाणु पदार्थ का सबसे छोटा कण है, जिसमें प्रोटॉन, न्यूट्रॉन और इलेक्ट्रॉन होते हैं।",
+            listOf("कोशिका क्या", "कोशिका की परिभाषा") to
+                "कोशिका जीव की सबसे छोटी इकाई है। सभी जीव कोशिकाओं से बने होते हैं।",
+            listOf("प्रकाश संश्लेषण", "photosynthesis") to
+                "प्रकाश संश्लेषण में पौधे सूर्य के प्रकाश, पानी और कार्बन डाइऑक्साइड से अपना भोजन बनाते हैं और ऑक्सीजन छोड़ते हैं।",
+            listOf("dna", "डीएनए") to
+                "DNA वह अणु है जिसमें जीव के आनुवंशिक गुण छिपे होते हैं, यह कोशिका के केंद्रक में होता है।",
+            listOf("पानी का सूत्र", "जल का सूत्र", "h2o") to
+                "पानी का रासायनिक सूत्र H2O है, यानी दो हाइड्रोजन और एक ऑक्सीजन परमाणु।",
+            listOf("कार्बन डाइऑक्साइड का सूत्र", "co2") to
+                "कार्बन डाइऑक्साइड का सूत्र CO2 है।",
+            listOf("sin 30", "साइन 30") to "sin 30 डिग्री बराबर आधा, यानी 0.5 होता है।",
+            listOf("cos 60", "कॉस 60") to "cos 60 डिग्री बराबर आधा, यानी 0.5 होता है।",
+            listOf("tan 45", "टैन 45") to "tan 45 डिग्री बराबर 1 होता है।",
+            listOf("द्विघात समीकरण", "quadratic") to
+                "द्विघात समीकरण ax वर्ग जमा bx जमा c बराबर 0 का हल श्रीधराचार्य सूत्र से निकलता है: x बराबर ऋण b जमा-घटा वर्गमूल b वर्ग घटा 4ac, भाग 2a।",
+            listOf("(a+b)", "a जमा b का वर्ग", "a plus b का वर्ग") to
+                "a जमा b का वर्ग बराबर a वर्ग जमा 2ab जमा b वर्ग होता है।",
+            listOf("संविधान कब", "संविधान लागू") to
+                "भारत का संविधान 26 जनवरी 1950 को लागू हुआ था।",
+            listOf("स्वतंत्रता कब", "आजादी कब", "आज़ादी कब") to
+                "भारत 15 अगस्त 1947 को स्वतंत्र हुआ था।",
+            listOf("मौलिक अधिकार") to
+                "भारतीय संविधान में 6 मौलिक अधिकार हैं: समानता, स्वतंत्रता, शोषण के विरुद्ध, धार्मिक स्वतंत्रता, सांस्कृतिक-शैक्षणिक और संवैधानिक उपचार का अधिकार।",
+            listOf("आवर्त सारणी") to
+                "आवर्त सारणी में तत्वों को उनके परमाणु क्रमांक के बढ़ते क्रम में रखा गया है। इसमें 18 समूह और 7 आवर्त हैं।",
+            listOf("विद्युत धारा क्या", "धारा क्या") to
+                "विद्युत धारा आवेश के प्रवाह की दर है, इसकी इकाई एम्पीयर है।",
+            listOf("तरंगदैर्ध्य", "आवृत्ति का सूत्र") to
+                "तरंग की चाल बराबर आवृत्ति गुणा तरंगदैर्ध्य होती है।")
+        for ((keys, answer) in table)
+            if (keys.any { q.contains(it) }) return answer
+        return null
     }
 
     /** Last-resort: Google search page snippet text. */
@@ -824,6 +953,8 @@ class CommandProcessor(private val context: Context) {
         val drop = listOf("कौन है", "कौन हैं", "कौन था", "क्या है", "क्या हैं", "कब हुआ",
             "कब है", "कहाँ है", "कहां है", "कैसे है", "कितना है", "कितने हैं",
             "बताओ", "बताइए", "बता", "मुझे", "दोस्त", "please", "who is", "what is",
+            "समझाओ", "समझाइए", "परिभाषा", "का सूत्र", "सूत्र", "क्या होता है",
+            "किसे कहते हैं", "कहते हैं", "explain", "definition of",
             "when is", "where is", "tell me", "के बारे में")
         for (w in drop) t = t.replace(" $w ", " ")
         return t.replace(Regex("\\s+"), " ").trim().ifBlank { q }
@@ -854,7 +985,8 @@ class CommandProcessor(private val context: Context) {
         } catch (t: Throwable) { null } finally { try { conn?.disconnect() } catch (e: Exception) {} }
     }
 
-    private fun wikiAnswer(lang: String, topic: String): String? {
+    private fun wikiAnswer(lang: String, topic: String,
+                           sentences: Int = 2, maxChars: Int = 240): String? {
         if (topic.isBlank()) return null
         val search = httpGet("https://$lang.wikipedia.org/w/api.php?action=opensearch" +
             "&search=" + Uri.encode(topic) + "&limit=1&format=json") ?: return null
@@ -863,34 +995,52 @@ class CommandProcessor(private val context: Context) {
         val title = titles.optString(0)
         if (title.isBlank()) return null
         val page = httpGet("https://$lang.wikipedia.org/w/api.php?action=query" +
-            "&prop=extracts&exintro=1&explaintext=1&exsentences=2&redirects=1&format=json" +
+            "&prop=extracts&exintro=1&explaintext=1&exsentences=$sentences&redirects=1&format=json" +
             "&titles=" + Uri.encode(title)) ?: return null
         val pages = JSONObject(page).optJSONObject("query")?.optJSONObject("pages") ?: return null
         val keys = pages.keys()
         while (keys.hasNext()) {
             val extract = pages.optJSONObject(keys.next())?.optString("extract") ?: continue
-            shortAnswer(extract)?.let { return it }
+            shortAnswer(extract, maxChars, sentences)?.let { return it }
         }
         return null
     }
 
-    private fun duckAnswer(q: String): String? {
+    private fun duckAnswer(q: String, maxChars: Int = 240): String? {
         val json = httpGet("https://api.duckduckgo.com/?q=" + Uri.encode(q) +
             "&format=json&no_html=1&skip_disambig=1") ?: return null
         val obj = JSONObject(json)
         val text = obj.optString("AbstractText").ifBlank { obj.optString("Answer") }
-        return shortAnswer(text)
+        return shortAnswer(text, maxChars, if (maxChars > 300) 5 else 2)
     }
 
-    /** First 1-2 sentences, cleaned for speech, max ~240 chars. */
-    private fun shortAnswer(raw: String?): String? {
+    /** DuckDuckGo lite HTML results: first result snippet. */
+    private fun duckLiteAnswer(q: String, maxChars: Int = 240): String? {
+        val html = httpGet("https://lite.duckduckgo.com/lite/?q=" +
+            Uri.encode(q) + "&kl=in-hi") ?: return null
+        val snippets = Regex("result-snippet[^>]*>(.*?)</td>",
+            RegexOption.DOT_MATCHES_ALL).findAll(html)
+            .map { it.groupValues[1].replace(Regex("<[^>]+>"), " ")
+                .replace("&amp;", "&").replace("&quot;", "\"")
+                .replace("&#39;", "'").replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length >= 30 }.toList()
+        if (snippets.isEmpty()) return null
+        val joined = if (maxChars > 300) snippets.take(2).joinToString(" ")
+                     else snippets[0]
+        return shortAnswer(joined, maxChars, if (maxChars > 300) 5 else 2)
+    }
+
+    /** First sentences, cleaned for speech, capped for TTS. */
+    private fun shortAnswer(raw: String?, maxChars: Int = 240,
+                            maxSentences: Int = 2): String? {
         if (raw.isNullOrBlank()) return null
         var t = raw.replace(Regex("\\([^)]*\\)"), " ")
             .replace(Regex("\\s+"), " ").trim()
         if (t.length < 15) return null
         val sentences = t.split(Regex("(?<=[।.!?])\\s+")).filter { it.isNotBlank() }
-        t = sentences.take(2).joinToString(" ")
-        if (t.length > 240) t = t.substring(0, 240).substringBeforeLast(" ") + "…"
+        t = sentences.take(maxSentences).joinToString(" ")
+        if (t.length > maxChars)
+            t = t.substring(0, maxChars).substringBeforeLast(" ") + "…"
         return t
     }
 
@@ -1341,7 +1491,8 @@ class CommandProcessor(private val context: Context) {
         "किसी को call लगाना, WhatsApp-YouTube जैसे app खोलना, गाना search करके चलाना, " +
         "alarm, timer और reminder लगाना, समय-तारीख और battery बताना, " +
         "volume-रौशनी बदलना, camera खोलना, SMS भेजना, notification पढ़ना, " +
-        "मौसम, गिरिडीह-झारखंड-देश-दुनिया की खबरें और कोई भी सवाल पूछो तो जवाब देना। " +
+        "मौसम, गिरिडीह-झारखंड-देश-दुनिया की खबरें, calculator के हिसाब, " +
+        "पढ़ाई के सवालों के जवाब, alarm हटाना, note लिखना और कहानी सुनाना। " +
         "बस हे दोस्त बोलकर काम बोलो!")
 
     private fun joke() {
@@ -1514,7 +1665,13 @@ class CommandProcessor(private val context: Context) {
             if (intent.resolveActivity(context.packageManager) == null) false
             else { context.startActivity(intent); true }
         } catch (e: Exception) { false }
-        if (ok) speak("हो गया दोस्त, $label का timer लगा दिया")
+        if (ok) {
+            val end = Calendar.getInstance().apply {
+                timeInMillis = System.currentTimeMillis() + seconds * 1000L }
+            recordAlarm("timer", end.get(Calendar.HOUR_OF_DAY),
+                end.get(Calendar.MINUTE), end.timeInMillis, "$label timer", -1)
+            speak("हो गया दोस्त, $label का timer लगा दिया")
+        }
         else if (scheduleOwnAlarm(seconds * 1000L, "$label का timer पूरा हो गया दोस्त"))
             speak("हो गया दोस्त, $label का timer लगा दिया")
         else speak("Timer लग नहीं पाया दोस्त")
@@ -1533,7 +1690,17 @@ class CommandProcessor(private val context: Context) {
             if (intent.resolveActivity(context.packageManager) == null) false
             else { context.startActivity(intent); true }
         } catch (e: Exception) { false }
-        if (ok) { speak("हो गया दोस्त, $label का alarm लगा दिया"); return }
+        if (ok) {
+            val next = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                if (timeInMillis <= System.currentTimeMillis())
+                    add(Calendar.DAY_OF_YEAR, 1)
+            }
+            recordAlarm("alarm", hour, minute, next.timeInMillis,
+                "$label alarm", -1)
+            speak("हो गया दोस्त, $label का alarm लगा दिया"); return
+        }
         // Clock app refused: our own exact alarm at that time instead.
         val cal = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute)
@@ -1604,9 +1771,578 @@ class CommandProcessor(private val context: Context) {
                 Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, show), pi)
+            val cal = Calendar.getInstance().apply { timeInMillis = triggerAt }
+            recordAlarm("own", cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE), triggerAt, message,
+                (triggerAt % Int.MAX_VALUE).toInt())
             true
         } catch (e: Exception) { false }
     }
+
+
+    // ---------------- v4.3: real AI-assistant brain ----------------
+    // Manish: "मैं जो जो काम बता रहा हूँ वो सिर्फ ही करो — आप समझ सकते हैं
+    // कि एक AI Assistant में क्या क्या चाहिए।" Full checklist, designed
+    // here, not only the examples he happened to say: calculator, study
+    // Q&A (class 10/11/12), alarm delete/list, unit conversion, date
+    // maths, translation/dictionary/spelling, notes, story. Every item
+    // COMPLETES the task and speaks the result — never opens-only.
+
+    /** Entry point checked early in handle(). True = handled. */
+    private fun handleBrain(cmd: String): Boolean {
+        if (isAlarmDismissIntent(cmd)) { dismissAlarm(cmd); return true }
+        if (isAlarmListIntent(cmd)) { listAlarms(); return true }
+        if (tryCalculator(cmd)) return true
+        if (tryUnitConversion(cmd)) return true
+        if (tryDateMaths(cmd)) return true
+        if (tryNotes(cmd)) return true
+        if (tryDictionaryTranslate(cmd)) return true
+        if (containsAny(cmd, "कहानी सुनाओ", "कहानी सुनाव", "story सुनाओ",
+                "एक कहानी", "kahani sunao")) { tellStory(); return true }
+        return false
+    }
+
+    // ---------- Calculator ----------
+    // "दो into दो", "पच्चीस गुणा चार", "100 जमा 50", "90 भाग 3",
+    // "200 का 10 प्रतिशत", "पांच का वर्ग", "144 का वर्गमूल",
+    // "2 की घात 10", "पांच का पहाड़ा", "(3 जमा 4) गुणा 2" all answer aloud.
+
+    private fun tryCalculator(cmd: String): Boolean {
+        // Table (पहाड़ा)
+        if (containsAny(cmd, "पहाड़ा", "पहाडा", "table सुनाओ", "table बताओ")) {
+            val n = parseNumbers(cmd).firstOrNull() ?: return false
+            val lines = (1..10).joinToString("। ") { "$n गुणा $it बराबर ${n * it}" }
+            speak("$n का पहाड़ा सुनो दोस्त: $lines")
+            return true
+        }
+        // Square / square root / cube
+        val nums = parseNumbers(cmd)
+        if (containsAny(cmd, "वर्गमूल", "square root", "sqrt") && nums.isNotEmpty()) {
+            val v = kotlin.math.sqrt(nums[0].toDouble())
+            speak("${nums[0]} का वर्गमूल ${fmtNum(v)} होता है दोस्त")
+            return true
+        }
+        if (containsAny(cmd, "का वर्ग", "square", "स्क्वायर") && nums.isNotEmpty()) {
+            speak("${nums[0]} का वर्ग ${nums[0] * nums[0]} होता है दोस्त")
+            return true
+        }
+        if (containsAny(cmd, "का घन", "cube", "क्यूब") && nums.isNotEmpty()) {
+            speak("${nums[0]} का घन ${nums[0] * nums[0] * nums[0]} होता है दोस्त")
+            return true
+        }
+        // Percent of: "200 का 10 प्रतिशत" / "200 का 10 percent"
+        if (containsAny(cmd, "प्रतिशत", "percent", "%") && nums.size >= 2) {
+            val v = nums[0] * nums[1] / 100.0
+            speak("${nums[0]} का ${nums[1]} प्रतिशत ${fmtNum(v)} होता है दोस्त")
+            return true
+        }
+        // Power: "2 की घात 10" / "2 power 10"
+        if (containsAny(cmd, "घात", "power") && nums.size >= 2) {
+            val v = Math.pow(nums[0].toDouble(), nums[1].toDouble())
+            speak("${nums[0]} की घात ${nums[1]} बराबर ${fmtNum(v)} होता है दोस्त")
+            return true
+        }
+        // General expression with an operator word/symbol.
+        val expr = buildExpression(cmd) ?: return false
+        val value = evalExpression(expr) ?: return false
+        if (value.isNaN() || value.isInfinite()) {
+            speak("दोस्त, शून्य से भाग नहीं होता")
+            return true
+        }
+        speak("बराबर ${fmtNum(value)} होता है दोस्त")
+        return true
+    }
+
+    /** Words -> arithmetic expression, or null if not a calculation. */
+    private fun buildExpression(cmd: String): String? {
+        var c = " " + cmd + " "
+        val ops = listOf(
+            "divided by" to " / ", "भाग दो" to " / ", "भाग" to " / ",
+            "divide" to " / ", "÷" to " / ",
+            "गुणा करो" to " * ", "गुणा" to " * ", "गुणे" to " * ",
+            "into" to " * ", "इंटू" to " * ", "times" to " * ", "×" to " * ",
+            "जोड़ो" to " + ", "जोड़" to " + ", "जमा" to " + ",
+            "plus" to " + ", "प्लस" to " + ",
+            "घटाओ" to " - ", "घटा" to " - ", "minus" to " - ",
+            "माइनस" to " - ",
+            "प्रतिशत" to " % ", "percent" to " % ")
+        var hasOp = false
+        for ((w, sym) in ops) if (c.contains(w)) { c = c.replace(w, sym); hasOp = true }
+        if (c.contains("*") || c.contains("+") ||
+            Regex("\\d\\s*-\\s*\\d").containsMatchIn(c) ||
+            Regex("\\d\\s*/\\s*\\d").containsMatchIn(c)) hasOp = true
+        if (!hasOp) return null
+        // Drop question/filler words, convert number words to digits.
+        val filler = setOf("कितना", "कितने", "होता", "है", "होगा", "बताओ",
+            "बता", "दोस्त", "calculate", "कैलकुलेटर", "calculator", "करो",
+            "कर", "का", "की", "के", "को", "में", "से", "और", "what", "is",
+            "बराबर", "equals", "equal", "होते", "हैं", "जवाब")
+        val out = StringBuilder()
+        var numbers = 0
+        var pending: Double? = null // compound numbers: दो सौ = 200
+        fun flush() { pending?.let { out.append(fmtNum(it)).append(' '); numbers++ }; pending = null }
+        for (rawTok in c.replace(Regex("[,।!?]"), " ").split(" ")) {
+            val tok = rawTok.trim()
+            if (tok.isBlank() || tok in filler) continue
+            when {
+                tok in listOf("+", "-", "*", "/", "%", "(", ")") -> {
+                    flush(); out.append(tok).append(' ')
+                }
+                tok == "सौ" || tok == "sau" -> pending = (pending ?: 1.0) * 100
+                tok == "हज़ार" || tok == "हजार" || tok == "hazaar" || tok == "hazar" ->
+                    pending = (pending ?: 1.0) * 1000
+                tok == "लाख" || tok == "lakh" -> pending = (pending ?: 1.0) * 100000
+                tok == "करोड़" || tok == "crore" -> pending = (pending ?: 1.0) * 10000000
+                tok == "आधा" || tok == "aadha" -> pending = (pending ?: 0.0) + 0.5
+                tok == "दशमलव" || tok == "point" -> { flush(); out.append(". ") }
+                else -> {
+                    val n = numberWord(tok) ?: tok.toDoubleOrNull()
+                    if (n != null) {
+                        // "दो सौ पचास": add smaller part after multiplier.
+                        pending = if (pending != null && pending!! >= 100)
+                            pending!! + n.toDouble() else (pending ?: 0.0) + n.toDouble()
+                    } else if (tok.all { it.isDigit() || it == '.' }) {
+                        flush(); out.append(tok).append(' '); numbers++
+                    } else if (tok.length > 1 && tok.any { it.isDigit() }) {
+                        // glued like "2x3" or "5+5"
+                        flush(); out.append(tok.replace("x", "*")).append(' '); numbers++
+                    }
+                    // unknown words ignored (mishears/filler)
+                }
+            }
+        }
+        flush()
+        val expr = out.toString().trim()
+        if (numbers < 2) return null
+        if (!expr.any { it in "+-*/%" }) return null
+        return expr
+    }
+
+    /** Recursive-descent evaluator: + - * / % ( ) unary minus. */
+    private fun evalExpression(expr: String): Double? {
+        val toks = Regex("\\d+\\.?\\d*|\\.\\d+|[+\\-*/%()]")
+            .findAll(expr).map { it.value }.toList()
+        if (toks.isEmpty()) return null
+        return evalTokens(toks)
+    }
+
+    private fun evalTokens(toks: List<String>): Double? {
+        class Parser {
+            var pos = 0
+            fun peek(): String? = toks.getOrNull(pos)
+            fun expr(): Double? {
+                var v = term() ?: return null
+                while (peek() == "+" || peek() == "-") {
+                    val op = toks[pos++]; val r = term() ?: return null
+                    v = if (op == "+") v + r else v - r
+                }
+                return v
+            }
+            fun term(): Double? {
+                var v = factor() ?: return null
+                while (peek() == "*" || peek() == "/") {
+                    val op = toks[pos++]; val r = factor() ?: return null
+                    v = if (op == "*") v * r else v / r
+                }
+                return v
+            }
+            fun factor(): Double? {
+                var v: Double
+                when {
+                    peek() == "-" -> { pos++; v = -(factor() ?: return null) }
+                    peek() == "(" -> {
+                        pos++; v = expr() ?: return null
+                        if (peek() == ")") pos++ else return null
+                    }
+                    else -> {
+                        v = peek()?.toDoubleOrNull() ?: return null
+                        pos++
+                    }
+                }
+                if (peek() == "%") { pos++; v /= 100.0 }
+                return v
+            }
+        }
+        val parser = Parser()
+        val result = parser.expr() ?: return null
+        return if (parser.pos == toks.size) result else null
+    }
+
+    private fun fmtNum(v: Double): String = when {
+        v.isNaN() || v.isInfinite() -> v.toString()
+        v == kotlin.math.floor(v) && kotlin.math.abs(v) < 1e15 ->
+            v.toLong().toString()
+        else -> String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
+    }
+
+    // ---------- Unit conversion ----------
+    private fun tryUnitConversion(cmd: String): Boolean {
+        // Temperature first (not a simple factor).
+        val nums = parseNumbers(cmd)
+        if (containsAny(cmd, "सेल्सियस", "celsius") &&
+            containsAny(cmd, "फारेनहाइट", "fahrenheit") && nums.isNotEmpty()) {
+            val f = nums[0] * 9.0 / 5.0 + 32
+            speak("${nums[0]} डिग्री सेल्सियस बराबर ${fmtNum(f)} डिग्री फारेनहाइट होता है दोस्त")
+            return true
+        }
+        if (containsAny(cmd, "फारेनहाइट", "fahrenheit") &&
+            containsAny(cmd, "सेल्सियस", "celsius") && nums.isNotEmpty()) {
+            val cels = (nums[0] - 32) * 5.0 / 9.0
+            speak("${nums[0]} डिग्री फारेनहाइट बराबर ${fmtNum(cels)} डिग्री सेल्सियस होता है दोस्त")
+            return true
+        }
+        // unit name -> (factor to base, display, group)
+        val units = listOf(
+            Triple(listOf("मिलीमीटर", "millimeter", "mm"), 0.001 to "मिलीमीटर", "len"),
+            Triple(listOf("सेंटीमीटर", "centimeter", "cm"), 0.01 to "सेंटीमीटर", "len"),
+            Triple(listOf("इंच", "inch"), 0.0254 to "इंच", "len"),
+            Triple(listOf("फुट", "फीट", "foot", "feet", "ft"), 0.3048 to "फुट", "len"),
+            Triple(listOf("गज", "yard"), 0.9144 to "गज", "len"),
+            Triple(listOf("किलोमीटर", "kilometer", "km"), 1000.0 to "किलोमीटर", "len"),
+            Triple(listOf("मील", "mile"), 1609.34 to "मील", "len"),
+            Triple(listOf("मीटर", "meter", "metre"), 1.0 to "मीटर", "len"),
+            Triple(listOf("मिलीग्राम", "milligram", "mg"), 0.001 to "मिलीग्राम", "wt"),
+            Triple(listOf("किलोग्राम", "kilogram", "किलो", "kg"), 1000.0 to "किलोग्राम", "wt"),
+            Triple(listOf("क्विंटल", "quintal"), 100000.0 to "क्विंटल", "wt"),
+            Triple(listOf("टन", "tonne", "ton"), 1000000.0 to "टन", "wt"),
+            Triple(listOf("ग्राम", "gram"), 1.0 to "ग्राम", "wt"),
+            Triple(listOf("मिलीलीटर", "milliliter", "ml"), 1.0 to "मिलीलीटर", "vol"),
+            Triple(listOf("लीटर", "liter", "litre"), 1000.0 to "लीटर", "vol"),
+            Triple(listOf("सेकंड", "second"), 1.0 to "सेकंड", "time"),
+            Triple(listOf("मिनट", "minute"), 60.0 to "मिनट", "time"),
+            Triple(listOf("घंटा", "घंटे", "hour"), 3600.0 to "घंटा", "time"),
+            Triple(listOf("दिन", "day"), 86400.0 to "दिन", "time"),
+            Triple(listOf("सप्ताह", "हफ्ता", "week"), 604800.0 to "सप्ताह", "time"),
+            Triple(listOf("साल", "वर्ष", "year"), 31557600.0 to "साल", "time"))
+        // Find units in order of appearance in the sentence.
+        val found = mutableListOf<Pair<Int, Triple<List<String>, Pair<Double, String>, String>>>()
+        for (u in units) for (name in u.first) {
+            val idx = cmd.indexOf(name)
+            if (idx >= 0) { found.add(idx to u); break }
+        }
+        val ordered = found.sortedBy { it.first }.map { it.second }
+            .distinctBy { it.second.second }
+        if (ordered.size < 2 || nums.isEmpty()) return false
+        val from = ordered[0]; val to = ordered[1]
+        if (from.third != to.third) return false
+        if (!containsAny(cmd, "कितने", "कितना", "बदलो", "बदल", "में", "बराबर",
+                "convert", "होते", "होता", "होंगे")) return false
+        val value = nums[0] * from.second.first / to.second.first
+        speak("${nums[0]} ${from.second.second} बराबर ${fmtNum(value)} ${to.second.second} होता है दोस्त")
+        return true
+    }
+
+    // ---------- Date maths ----------
+    private fun tryDateMaths(cmd: String): Boolean {
+        val fmt = java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Locale("hi", "IN"))
+        val nums = parseNumbers(cmd)
+        when {
+            containsAny(cmd, "परसों") && containsAny(cmd, "दिन", "तारीख") -> {
+                val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 2) }
+                speak("परसों ${fmt.format(cal.time)} होगा दोस्त"); return true
+            }
+            containsAny(cmd, "कल") && containsAny(cmd, "कौन सा दिन", "कौनसा दिन", "तारीख") -> {
+                val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+                speak("कल ${fmt.format(cal.time)} होगा दोस्त"); return true
+            }
+            nums.isNotEmpty() && containsAny(cmd, "दिन बाद") -> {
+                val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, nums[0]) }
+                speak("${nums[0]} दिन बाद ${fmt.format(cal.time)} होगा दोस्त"); return true
+            }
+            nums.isNotEmpty() && containsAny(cmd, "दिन पहले") -> {
+                val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -nums[0]) }
+                speak("${nums[0]} दिन पहले ${fmt.format(cal.time)} था दोस्त"); return true
+            }
+            containsAny(cmd, "उम्र", "आयु", "age") && nums.isNotEmpty() &&
+                nums[0] in 1900..2100 -> {
+                val age = Calendar.getInstance().get(Calendar.YEAR) - nums[0]
+                speak("अगर जन्म ${nums[0]} में हुआ है तो उम्र करीब $age साल होगी दोस्त")
+                return true
+            }
+        }
+        return false
+    }
+
+    // ---------- Notes (save / list / delete, spoken) ----------
+    private val notesPrefs by lazy {
+        context.getSharedPreferences("dost_notes", Context.MODE_PRIVATE) }
+
+    private fun tryNotes(cmd: String): Boolean {
+        if (containsAny(cmd, "नोटिफिकेशन", "notification")) return false
+        if (!containsAny(cmd, "note", "नोट", "लिख लो", "लिखलो", "याद रखो",
+                "मेरे notes", "मेरे नोट")) return false
+        val notes = notesPrefs.getStringSet("notes", emptySet())?.toMutableSet()
+            ?: mutableSetOf()
+        when {
+            containsAny(cmd, "सुनाओ", "बताओ", "पढ़ो", "दिखाओ", "list") -> {
+                if (notes.isEmpty()) speak("दोस्त, अभी कोई note save नहीं है")
+                else speak("आपके notes सुनो दोस्त: " +
+                    notes.mapIndexed { i, n -> "${i + 1}. $n" }.joinToString("। "))
+            }
+            containsAny(cmd, "हटाओ", "हटा", "मिटाओ", "delete", "साफ़ करो", "साफ करो") -> {
+                notes.clear()
+                notesPrefs.edit().putStringSet("notes", notes).apply()
+                speak("हो गया दोस्त, सारे notes हटा दिए")
+            }
+            else -> {
+                val text = extractName(cmd, listOf("note कर लो", "note करो",
+                    "note", "नोट कर लो", "नोट करो", "नोट", "लिख लो", "लिखलो",
+                    "याद रखो", "कर लो", "करो", "कि"))
+                if (text.isBlank()) {
+                    speak("क्या note करूँ दोस्त, बोलो")
+                } else {
+                    notes.add(text)
+                    notesPrefs.edit().putStringSet("notes", notes).apply()
+                    speak("हो गया दोस्त, note कर लिया: $text")
+                }
+            }
+        }
+        return true
+    }
+
+    // ---------- Dictionary / translation / spelling (spoken) ----------
+    private fun tryDictionaryTranslate(cmd: String): Boolean {
+        // Spelling: "school की spelling बताओ"
+        if (containsAny(cmd, "spelling", "स्पेलिंग", "वर्तनी")) {
+            val word = extractName(cmd, listOf("की spelling", "spelling",
+                "स्पेलिंग", "वर्तनी", "बताओ", "क्या है", "की", "का"))
+                .split(" ").firstOrNull { it.isNotBlank() } ?: return false
+            speak("$word की spelling है दोस्त: " +
+                word.uppercase(Locale.ROOT).toCharArray().joinToString("-"))
+            return true
+        }
+        // Meaning: "honest का मतलब क्या है" / "किताब का meaning"
+        if (containsAny(cmd, "का मतलब", "मतलब क्या", "meaning", "अर्थ क्या",
+                "का अर्थ")) {
+            val word = extractName(cmd, listOf("का मतलब क्या है", "का मतलब",
+                "मतलब क्या है", "मतलब", "meaning", "अर्थ क्या है", "का अर्थ",
+                "क्या है", "बताओ", "होता है"))
+                .split(" ").firstOrNull { it.isNotBlank() } ?: return false
+            speakMeaning(word)
+            return true
+        }
+        // Translation spoken: "hello को हिंदी में क्या कहते हैं",
+        // "धन्यवाद को english में"
+        if (containsAny(cmd, "हिंदी में", "english में", "अंग्रेजी में",
+                "अंग्रेज़ी में", "translate", "अनुवाद")) {
+            val toHindi = containsAny(cmd, "हिंदी में")
+            val phrase = extractName(cmd, listOf("को हिंदी में क्या कहते हैं",
+                "हिंदी में क्या कहते हैं", "हिंदी में", "को english में",
+                "english में", "अंग्रेजी में", "अंग्रेज़ी में", "translate करो",
+                "translate", "अनुवाद करो", "अनुवाद", "क्या कहते हैं",
+                "कैसे कहते हैं", "बताओ", "को"))
+            if (phrase.isBlank()) return false
+            speakTranslation(phrase, toHindi)
+            return true
+        }
+        return false
+    }
+
+    private fun speakMeaning(word: String) {
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        Thread {
+            var answer: String? = null
+            try {
+                val isEnglish = word.all { it.code < 128 }
+                if (isEnglish) {
+                    val json = httpGet("https://api.dictionaryapi.dev/api/v2/entries/en/" +
+                        Uri.encode(word))
+                    if (json != null) {
+                        val def = JSONArray(json).optJSONObject(0)
+                            ?.optJSONArray("meanings")?.optJSONObject(0)
+                            ?.optJSONArray("definitions")?.optJSONObject(0)
+                            ?.optString("definition")
+                        val hindi = translateOnline(word, "en", "hi")
+                        if (!def.isNullOrBlank())
+                            answer = "$word का मतलब है" +
+                                (if (hindi != null) " $hindi।" else "।") + " $def"
+                    }
+                    if (answer == null) {
+                        val hindi = translateOnline(word, "en", "hi")
+                        if (hindi != null) answer = "$word का मतलब $hindi होता है दोस्त"
+                    }
+                } else {
+                    val english = translateOnline(word, "hi", "en")
+                    if (english != null)
+                        answer = "$word को english में $english कहते हैं दोस्त"
+                }
+            } catch (t: Throwable) { answer = null }
+            finally { isAnswering = false; answeringSince = 0L }
+            speak(answer ?: "दोस्त, $word का मतलब अभी नहीं मिला, फिर पूछो")
+        }.start()
+    }
+
+    private fun speakTranslation(phrase: String, toHindi: Boolean) {
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        Thread {
+            val result = try {
+                translateOnline(phrase, if (toHindi) "en" else "hi",
+                    if (toHindi) "hi" else "en")
+            } catch (t: Throwable) { null }
+            finally { isAnswering = false; answeringSince = 0L }
+            if (result != null)
+                speak(if (toHindi) "$phrase को हिंदी में $result कहते हैं दोस्त"
+                      else "$phrase को english में $result कहते हैं दोस्त")
+            else speak("दोस्त, अनुवाद अभी नहीं हो पाया, internet check करो")
+        }.start()
+    }
+
+    /** Free MyMemory translation API, no key. */
+    private fun translateOnline(text: String, from: String, to: String): String? {
+        val json = httpGet("https://api.mymemory.translated.net/get?q=" +
+            Uri.encode(text) + "&langpair=$from|$to") ?: return null
+        val translated = JSONObject(json).optJSONObject("responseData")
+            ?.optString("translatedText")?.trim()
+        return if (translated.isNullOrBlank() ||
+            translated.equals(text, ignoreCase = true)) null else translated
+    }
+
+    private fun tellStory() {
+        val stories = listOf(
+            "एक गाँव में एक चालाक लोमड़ी रहती थी। एक दिन उसे पेड़ पर बैठा कौआ दिखा, " +
+                "जिसकी चोंच में रोटी का टुकड़ा था। लोमड़ी बोली, कौआ भाई, तुम्हारी आवाज़ " +
+                "बहुत मीठी है, एक गाना सुनाओ। कौए ने गाना गाने के लिए चोंच खोली और " +
+                "रोटी नीचे गिर गई। लोमड़ी रोटी लेकर भाग गई। सीख यह है दोस्त, " +
+                "झूठी तारीफ़ में कभी नहीं आना चाहिए।",
+            "एक प्यासा कौआ पानी की तलाश में उड़ रहा था। उसे एक घड़ा मिला, लेकिन पानी " +
+                "बहुत नीचे था। कौए ने एक-एक करके कंकड़ घड़े में डाले, पानी ऊपर आ गया " +
+                "और उसने पानी पी लिया। सीख यह है दोस्त, मेहनत और समझदारी से हर " +
+                "मुश्किल काम हो जाता है।",
+            "एक खरगोश और कछुए में दौड़ हुई। खरगोश तेज़ भागा और रास्ते में सो गया। " +
+                "कछुआ धीरे-धीरे चलता रहा और जीत गया। सीख यह है दोस्त, धीरे-धीरे " +
+                "लगातार मेहनत करने वाला ही सफल होता है।")
+        speak(stories.random())
+    }
+
+    // ---------- Alarm delete / list ----------
+    // "सुबह पांच बजे का alarm हटा दो" must actually remove it: clock-app
+    // dismiss intent (search by time) + cancel our own AlarmManager
+    // alarms recorded when set. List speaks what is set.
+
+    private fun isAlarmDismissIntent(cmd: String): Boolean =
+        containsAny(cmd, "alarm", "अलार्म", "timer", "टाइमर", "reminder",
+            "रिमाइंडर") &&
+        containsAny(cmd, "हटाओ", "हटा दो", "हटा", "बंद करो", "बंद कर दो",
+            "रद्द", "मिटाओ", "delete", "cancel", "कैंसिल", "बन्द करो")
+
+    private fun isAlarmListIntent(cmd: String): Boolean =
+        containsAny(cmd, "alarm", "अलार्म", "timer", "टाइमर") &&
+        containsAny(cmd, "कौन से", "कौनसा", "कौन सा", "list", "लिस्ट",
+            "कितने alarm", "लगे हैं", "लगा है", "दिखाओ")
+
+    private val alarmPrefs by lazy {
+        context.getSharedPreferences("dost_alarms", Context.MODE_PRIVATE) }
+
+    /** Record every alarm/timer/reminder we set, so delete/list work. */
+    private fun recordAlarm(kind: String, hour: Int, minute: Int,
+                            triggerAt: Long, message: String, requestCode: Int) {
+        val entries = alarmPrefs.getStringSet("alarms", emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        entries.removeAll { it.split("|").getOrNull(3)?.toLongOrNull()
+            ?.let { t -> t < System.currentTimeMillis() - 60000 } == true }
+        entries.add("$kind|$hour|$minute|$triggerAt|$message|$requestCode")
+        alarmPrefs.edit().putStringSet("alarms", entries).apply()
+    }
+
+    private fun storedAlarms(): MutableSet<String> {
+        val entries = alarmPrefs.getStringSet("alarms", emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        entries.removeAll { it.split("|").getOrNull(3)?.toLongOrNull()
+            ?.let { t -> t < System.currentTimeMillis() - 60000 } == true }
+        return entries
+    }
+
+    private fun cancelOwnAlarm(entry: String) {
+        val parts = entry.split("|")
+        val code = parts.getOrNull(5)?.toIntOrNull() ?: return
+        try {
+            val fire = Intent(context, DostAlarmReceiver::class.java)
+                .putExtra(DostAlarmReceiver.EXTRA_MESSAGE, parts.getOrNull(4) ?: "")
+            val pi = PendingIntent.getBroadcast(context, code, fire,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+            if (pi != null) {
+                val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                am.cancel(pi); pi.cancel()
+            }
+        } catch (e: Exception) {}
+    }
+
+    private fun dismissAlarm(cmd: String) {
+        val entries = storedAlarms()
+        val all = containsAny(cmd, "सारे", "सभी", "all", "पूरे")
+        val clock = parseClockTime(cmd)
+        var removedOwn = 0
+        val remaining = mutableSetOf<String>()
+        for (entry in entries) {
+            val parts = entry.split("|")
+            val h = parts.getOrNull(1)?.toIntOrNull()
+            val m = parts.getOrNull(2)?.toIntOrNull()
+            val match = all || (clock != null && h == clock.first && m == clock.second) ||
+                (clock == null && containsAny(cmd, "timer", "टाइमर") &&
+                    parts.getOrNull(0) == "timer") ||
+                (clock == null && !all && entries.size == 1)
+            if (match) { cancelOwnAlarm(entry); removedOwn++ }
+            else remaining.add(entry)
+        }
+        alarmPrefs.edit().putStringSet("alarms", remaining).apply()
+        // Clock-app alarm: dismiss by time search, no UI.
+        var clockDismissed = false
+        if (clock != null && !containsAny(cmd, "timer", "टाइमर")) {
+            val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE,
+                    AlarmClock.VALUE_ALARM_SEARCH_MODE_TIME)
+                putExtra(AlarmClock.EXTRA_HOUR, clock.first)
+                putExtra(AlarmClock.EXTRA_MINUTES, clock.second)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            clockDismissed = try {
+                if (intent.resolveActivity(context.packageManager) == null) false
+                else { context.startActivity(intent); true }
+            } catch (e: Exception) { false }
+        }
+        val label = if (clock != null) clockLabel(clock.first, clock.second) + " का "
+                    else ""
+        speak(when {
+            all -> "हो गया दोस्त, सारे alarm हटा दिए"
+            removedOwn > 0 || clockDismissed ->
+                "हो गया दोस्त, ${label}alarm हटा दिया"
+            clock != null ->
+                "दोस्त, ${label}alarm नहीं मिला, शायद पहले से हटा है"
+            else -> "दोस्त, हटाने के लिए कोई alarm नहीं मिला"
+        })
+    }
+
+    private fun listAlarms() {
+        val entries = storedAlarms()
+        alarmPrefs.edit().putStringSet("alarms", entries).apply()
+        if (entries.isEmpty()) {
+            speak("दोस्त, अभी कोई alarm नहीं लगा है। लगाना हो तो बोलो, " +
+                "सुबह पांच बजे का alarm लगाओ")
+            // Also show the clock app's alarms screen so he can see any
+            // alarm set outside दोस्त.
+            try {
+                context.startActivity(Intent(AlarmClock.ACTION_SHOW_ALARMS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {}
+            return
+        }
+        val labels = entries.sortedBy {
+            it.split("|").getOrNull(3)?.toLongOrNull() ?: Long.MAX_VALUE
+        }.map { entry ->
+            val p = entry.split("|")
+            val h = p.getOrNull(1)?.toIntOrNull() ?: 0
+            val m = p.getOrNull(2)?.toIntOrNull() ?: 0
+            when (p.getOrNull(0)) {
+                "timer" -> "timer, ${clockLabel(h, m)} बजेगा"
+                "reminder" -> "reminder, ${clockLabel(h, m)}"
+                else -> "${clockLabel(h, m)} का alarm"
+            }
+        }
+        speak("दोस्त, ये alarm लगे हैं: " +
+            labels.mapIndexed { i, l -> "${i + 1}. $l" }.joinToString("। "))
+    }
+
 
     private fun volume(cmd: String) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
