@@ -94,8 +94,8 @@ class CommandProcessor(private val context: Context) {
         fuzzyIntent(cmd)?.let { return it }
         return when {
                             n.contains("female") -> 3
-                            Regex("hi[-_]in[-_]x[-_]hi[ace]([-_]|$)").containsMatchIn(n) -> 2
-                            n.contains("male") || Regex("hi[-_]in[-_]x[-_]hi[bdf]([-_]|$)").containsMatchIn(n) -> -1
+                            Regex("hi[-_]in[-_]x[-_]hi[ace]([-_]|[$])").containsMatchIn(n) -> 2
+                            n.contains("male") || Regex("hi[-_]in[-_]x[-_]hi[bdf]([-_]|[$])").containsMatchIn(n) -> -1
                             else -> 0
                         }
                     }
