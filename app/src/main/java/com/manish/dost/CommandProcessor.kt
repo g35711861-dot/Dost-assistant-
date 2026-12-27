@@ -73,7 +73,23 @@ class CommandProcessor(private val context: Context) {
                         tts?.language = Locale.ENGLISH
                     }
                 }
-                tts?.setSpeechRate(1.05f)
+                // Cheerful friendly dost voice (v3.3): Manish said the old
+                // voice sounded sad/crying. Pick the best Hindi voice the
+                // phone offers (high-quality/network, male if available),
+                // slightly higher pitch + brisk rate = happy, not slow/low.
+                try {
+                    val voices = tts?.voices?.filter {
+                        it.locale?.language == "hi" &&
+                        !it.features.contains(android.speech.tts.TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                    } ?: emptyList()
+                    val best = voices.maxWithOrNull(compareBy(
+                        { if (it.name.contains("male", true) && !it.name.contains("female", true)) 1 else 0 },
+                        { it.quality },
+                        { if (it.isNetworkConnectionRequired) 1 else 0 }))
+                    if (best != null) tts?.voice = best
+                } catch (e: Exception) {}
+                tts?.setPitch(1.12f)
+                tts?.setSpeechRate(1.04f)
                 try { tts?.setAudioAttributes(speechAttributes) } catch (e: Exception) {}
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -359,7 +375,7 @@ class CommandProcessor(private val context: Context) {
         if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
         offlineAnswer(q)?.let { speak(it); return }
         isAnswering = true
-        speak("एक मिनट दोस्त, देख रहा हूँ")
+        speak("हाँ दोस्त, एक मिनट, अभी बताता हूँ!")
         Thread {
             val answer = try {
                 wikiAnswer("hi", cleanQuestion(q))
