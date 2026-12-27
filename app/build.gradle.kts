@@ -89,8 +89,8 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-    // Model files must not be compressed (Vosk reads them from assets).
-    androidResources { noCompress += listOf("mdl", "fst", "int", "dubm", "ie", "mat", "stats") }
+    // Model assets stay compressed in the APK (smaller download);
+    // Vosk StorageService unpacks them via AssetManager on first run.
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }
