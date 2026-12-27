@@ -245,6 +245,7 @@ class CommandProcessor(private val context: Context) {
         for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त", "दोस्तो", "दोस्त", "dosto", "dost"))
             cmd = cmd.replace(w, " ")
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
+        cmd = normalizeLocal(cmd)
 
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
@@ -405,6 +406,29 @@ class CommandProcessor(private val context: Context) {
         }
     }
 
+    /**
+     * Nagpuri/Khortha (झारखंड local) command words -> Hindi equivalents.
+     * Google hi-IN hears these in Devanagari; parser then understands.
+     */
+    private fun normalizeLocal(input: String): String {
+        var c = " " + input + " "
+        val map = listOf(
+            "खोल दे" to "खोलो", "खोल द" to "खोलो", "खोलइ" to "खोलो",
+            "बंद कर दे" to "बंद करो", "बन्द कर" to "बंद करो",
+            "बुझाव" to "बंद करो", "बुझा दे" to "बंद करो", "बुझाइ" to "बंद करो",
+            "चालू कर दे" to "चालू करो", "जराव" to "चालू करो",
+            "जरा दे" to "चालू करो", "जराइ" to "चालू करो",
+            "फोन लगाव" to "कॉल करो", "फोन लगा दे" to "कॉल करो",
+            "कॉल कर दे" to "कॉल करो", "कॉल लगाव" to "कॉल करो",
+            "बात कराव" to "बात कराओ", "सुनाव" to "सुनाओ",
+            "बताव" to "बताओ", "देखाव" to "दिखाओ", "बजाव" to "बजाओ",
+            "चलाव" to "चलाओ", "लगाव" to "लगाओ", "कर दे" to "करो",
+            "कइसे" to "कैसे", "कखन" to "कब", "कउन" to "कौन",
+            "केकर" to "किसका", "कहाँ" to "कहाँ", "खबर सुनाव" to "खबर सुनाओ")
+        for ((k, v) in map) c = c.replace(k, v)
+        return c.replace(Regex("\\s+"), " ").trim()
+    }
+
     /** True if any token in cmd is within edit-distance 1 of a keyword. */
     private fun fuzzyHas(cmd: String, vararg keywords: String): Boolean {
         val tokens = cmd.split(" ").filter { it.isNotBlank() }
@@ -435,6 +459,10 @@ class CommandProcessor(private val context: Context) {
             }
             // Name extraction failed: spot a contact name inside the words.
             spotContactName(cmd)?.let { callContact(it, cmd); return true }
+        }
+        if (containsAny(cmd, "whatsapp", "whats app", "व्हाट्सएप", "वाट्सएप",
+                "व्हाट्सअप", "वॉट्सएप", "वाट्सप")) {
+            openApp("whatsapp"); return true
         }
         if (fuzzyHas(cmd, "youtube", "यूट्यूब", "यूटूब", "यूटयुब")) {
             val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
@@ -981,9 +1009,31 @@ class CommandProcessor(private val context: Context) {
     private fun openApp(name: String) {
         if (name.isBlank()) { speak("कौन सा app खोलूँ, नाम बोलो"); return }
         val pm = context.packageManager
+        // Known apps by exact package: WhatsApp can never become YouTube.
+        val known = mapOf(
+            "whatsapp" to "com.whatsapp", "व्हाट्सएप" to "com.whatsapp",
+            "वाट्सएप" to "com.whatsapp", "youtube" to "com.google.android.youtube",
+            "यूट्यूब" to "com.google.android.youtube",
+            "facebook" to "com.facebook.katana", "फेसबुक" to "com.facebook.katana",
+            "instagram" to "com.instagram.android", "इंस्टाग्राम" to "com.instagram.android",
+            "telegram" to "org.telegram.messenger", "टेलीग्राम" to "org.telegram.messenger",
+            "chrome" to "com.android.chrome", "क्रोम" to "com.android.chrome",
+            "gmail" to "com.google.android.gm", "जीमेल" to "com.google.android.gm",
+            "maps" to "com.google.android.apps.maps", "मैप" to "com.google.android.apps.maps")
+        val nameLower = name.lowercase(Locale.ROOT)
+        for ((k, pkg) in known) {
+            if (nameLower.contains(k)) {
+                val launchKnown = pm.getLaunchIntentForPackage(pkg)
+                if (launchKnown == null) { speak("$name app phone में नहीं मिला दोस्त"); return }
+                speak("$name खोल रही हूँ दोस्त")
+                context.startActivity(launchKnown.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            }
+        }
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(launcher, 0)
-        val appDict = mapOf("व्हाट्सएप" to "whatsapp", "यूट्यूब" to "youtube",
+        val appDict = mapOf("व्हाट्सएप" to "whatsapp", "वाट्सएप" to "whatsapp",
+            "व्हाट्सअप" to "whatsapp", "यूट्यूब" to "youtube",
             "फेसबुक" to "facebook", "इंस्टाग्राम" to "instagram", "कैमरा" to "camera",
             "गैलरी" to "gallery", "फोन" to "phone", "सेटिंग" to "settings")
         var query = name

@@ -8,7 +8,12 @@ import android.app.Service
 import android.content.Intent
 import android.os.Handler
 import android.os.IBinder
+import android.media.AudioManager
+import android.os.Bundle
 import android.os.Looper
+import android.speech.RecognitionListener as AndroidRecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.widget.Toast
 import org.json.JSONObject
 import org.vosk.Model
@@ -55,6 +60,17 @@ class AssistantService : Service(), RecognitionListener {
     @Volatile private var conversationUntil = 0L
     private var lastCommandText = ""
     private var lastCommandAt = 0L
+    // v3.5 hybrid recognition: Vosk small Hindi hears English app names
+    // badly (WhatsApp -> YouTube). Vosk now ONLY listens for the wake word;
+    // the actual command is heard by Google SpeechRecognizer (hi-IN),
+    // which understands Hindi + English far better. Vosk is the fallback
+    // when Google recognition is unavailable / offline.
+    private var googleRecognizer: SpeechRecognizer? = null
+    @Volatile private var googleListening = false
+    @Volatile private var voskRunning = false
+    private var googleErrors = 0
+    private var googleAvailable: Boolean? = null
+    private var savedMusicVolume = -1
     private val resumeRunnable: Runnable = object : Runnable {
         override fun run() {
             if (destroyed || processor.isSpeaking) return
@@ -66,20 +82,24 @@ class AssistantService : Service(), RecognitionListener {
                 }
                 handler.postDelayed(this, 600); return
             }
-        try { speechService?.setPause(false) } catch (e: Exception) {}
         busyUntil = 0L
         val now = System.currentTimeMillis()
         if (awaitingAfterSpeech || processor.awaitingReply) {
             // Question was asked: Manish's NEXT sentence (after cooldown) is
             // the command/answer — दोस्त's own question can never be it.
             awaitingAfterSpeech = false
-            awaitingCommandUntil = now + 12000
-            setStatus("🎧 हाँ मनीष, बोलिए…")
-        } else {
-            // Silently keep listening: conversation window (45s) accepts
-            // commands without हे दोस्त; no spoken prompt between tasks.
-            if (conversationUntil > 0L) conversationUntil = now + 45000
+            awaitingCommandUntil = now + 20000
+            setStatus("🎧 हाँ दोस्त, बोलिए…")
+            startGoogleListening()
+        } else if (conversationUntil > 0L) {
+            // Conversation mode: Google hears the next command, no wake
+            // word needed; window refreshed after every command.
+            conversationUntil = now + 45000
             setStatus("🎧 सुन रहा हूँ — काम बोलिए, Hey दोस्त ज़रूरी नहीं")
+            startGoogleListening()
+        } else {
+            resumeVosk()
+            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
         }
         }
     }
@@ -90,6 +110,7 @@ class AssistantService : Service(), RecognitionListener {
 
     /** Called synchronously from speak() BEFORE TTS audio starts. */
     private fun onSpeechStart() {
+        cancelGoogleListening()
         ttsActive = true
         busyUntil = Long.MAX_VALUE / 2
         ignoreResultsUntil = Long.MAX_VALUE / 2
@@ -143,6 +164,10 @@ class AssistantService : Service(), RecognitionListener {
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacksAndMessages(null)
+        cancelGoogleListening()
+        try { googleRecognizer?.destroy() } catch (e: Exception) {}
+        googleRecognizer = null
+        restoreBeepVolume()
         try { speechService?.stop() } catch (e: Exception) {}
         try { speechService?.shutdown() } catch (e: Exception) {}
         speechService = null
@@ -152,15 +177,22 @@ class AssistantService : Service(), RecognitionListener {
         super.onDestroy()
     }
 
-    private fun startListening() {
+    private fun startListening(greet: Boolean = true) {
         val m = model ?: return
+        if (voskRunning) {
+            try { speechService?.setPause(false) } catch (e: Exception) {}
+            return
+        }
         try {
             val recognizer = Recognizer(m, 16000.0f)
             speechService = SpeechService(recognizer, 16000.0f)
             speechService?.startListening(this)
+            voskRunning = true
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
-            // speak() hard-pauses recognition before audio starts (v3.2).
-            processor.speak("हे दोस्त, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
+            if (greet) {
+                // speak() hard-pauses recognition before audio starts (v3.2).
+                processor.speak("हे दोस्त, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
+            }
         } catch (e: Exception) {
             setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message}")
             processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
@@ -247,9 +279,17 @@ class AssistantService : Service(), RecognitionListener {
         if (now - processor.lastSpeechEndedAt < 3000 && processor.isEcho(clean)) return
         val rest = afterWake(clean)
         when {
-            rest != null && rest.length >= 3 -> {
+            rest != null && rest.length >= 3 && isLowRiskExact(rest) -> {
                 awaitingCommandUntil = 0
                 executeCommand(rest, clean)
+            }
+            rest != null && rest.length >= 3 -> {
+                // Vosk heard wake + something, but its command hearing is
+                // unreliable (WhatsApp -> YouTube). Google hears it properly.
+                awaitingAfterSpeech = true
+                awaitingCommandUntil = 0
+                conversationUntil = now + 90000
+                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
             }
             rest != null -> {
                 // Only "Hey दोस्त" heard — sentence AFTER the reply+cooldown
@@ -267,10 +307,15 @@ class AssistantService : Service(), RecognitionListener {
                 // Conversation mode: no wake word needed.
                 executeCommand(clean.lowercase(Locale.ROOT), clean)
             }
-            isClearCommand(clean) -> {
-                // Outside window: only a very clear command phrase works
-                // without wake (balances false triggers from background talk).
+            isClearCommand(clean) && isLowRiskExact(clean) -> {
                 executeCommand(clean.lowercase(Locale.ROOT), clean)
+            }
+            isClearCommand(clean) -> {
+                // App/call heard by Vosk may be wrong (WhatsApp->YouTube):
+                // ask once, Google hears the repeat correctly.
+                awaitingAfterSpeech = true
+                conversationUntil = now + 90000
+                processor.speak("फिर से बोलो दोस्त")
             }
             else -> {
                 // Background speech: ignore, keep listening.
@@ -298,13 +343,233 @@ class AssistantService : Service(), RecognitionListener {
         return device || openApp || call || nav || news
     }
 
+
+    /** Low-risk commands Vosk hearing is trusted for (no app/call names). */
+    private fun isLowRiskExact(text: String): Boolean {
+        val t = text.lowercase(Locale.ROOT)
+        val torch = listOf("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "बत्ती", "लाइट")
+            .any { t.contains(it) }
+        val nav = listOf("back", "बैक", "home", "होम", "पीछे").any { t.contains(it) }
+        val exactApp = listOf("whatsapp", "व्हाट्सएप", "वाट्सएप").any { t.contains(it) }
+        return torch || nav || exactApp
+    }
+
+    private fun resumeVosk() {
+        if (destroyed) return
+        if (voskRunning) {
+            try { speechService?.setPause(false) } catch (e: Exception) {}
+        } else {
+            startListening(greet = false)
+        }
+    }
+
+    private fun stopVoskForGoogle() {
+        if (!voskRunning) return
+        voskRunning = false
+        try { speechService?.stop() } catch (e: Exception) {}
+        try { speechService?.shutdown() } catch (e: Exception) {}
+        speechService = null
+    }
+
+    private fun muteBeep() {
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            if (savedMusicVolume < 0) {
+                savedMusicVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            }
+        } catch (e: Exception) {}
+    }
+
+    private fun restoreBeepVolume() {
+        if (savedMusicVolume < 0) return
+        try {
+            getSystemService(AudioManager::class.java)
+                .setStreamVolume(AudioManager.STREAM_MUSIC, savedMusicVolume, 0)
+        } catch (e: Exception) {}
+        savedMusicVolume = -1
+    }
+
+    private fun cancelGoogleListening() {
+        if (!googleListening) return
+        googleListening = false
+        try { googleRecognizer?.cancel() } catch (e: Exception) {}
+        restoreBeepVolume()
+    }
+
+    /**
+     * Google SpeechRecognizer hears the command (hi-IN: Hindi + English
+     * mix, and much Nagpuri/Khortha which is Hindi-close Devanagari).
+     * Falls back to Vosk command hearing if unavailable/offline.
+     */
+    private fun startGoogleListening() {
+        if (destroyed || googleListening || ttsActive || processor.isSpeaking) return
+        val available = googleAvailable ?: try {
+            SpeechRecognizer.isRecognitionAvailable(this)
+        } catch (e: Exception) { false }
+        googleAvailable = available
+        if (!available) { fallbackToVosk(); return }
+        stopVoskForGoogle()
+        // Small delay so Vosk fully releases the mic before Google takes it.
+        handler.postDelayed({
+            if (destroyed || ttsActive || processor.isSpeaking || googleListening) return@postDelayed
+            try {
+                if (googleRecognizer == null) {
+                    googleRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                    googleRecognizer?.setRecognitionListener(googleListener)
+                }
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
+                    putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES,
+                        arrayOf("en-IN", "hi-IN"))
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2500L)
+                    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                }
+                muteBeep()
+                googleListening = true
+                googleRecognizer?.startListening(intent)
+                setStatus("🎧 सुन रही हूँ दोस्त — काम बोलो")
+            } catch (e: Exception) {
+                googleListening = false
+                restoreBeepVolume()
+                fallbackToVosk()
+            }
+        }, 300)
+    }
+
+    private fun fallbackToVosk() {
+        // Google unavailable/offline: Vosk hears the command (old way).
+        awaitingCommandUntil = System.currentTimeMillis() + 20000
+        resumeVosk()
+        setStatus("🎧 सुन रहा हूँ — काम बोलिए")
+    }
+
+    private fun googleWindowActive(): Boolean {
+        val now = System.currentTimeMillis()
+        return now < conversationUntil || now < awaitingCommandUntil ||
+            processor.awaitingReply
+    }
+
+    private val googleListener: AndroidRecognitionListener =
+        object : AndroidRecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { restoreBeepVolume() }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {
+                val list = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val first = list?.firstOrNull()?.trim().orEmpty()
+                if (first.isNotBlank()) setStatus("👂 सुन रही हूँ: “$first”")
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onResults(results: Bundle?) {
+                googleListening = false
+                restoreBeepVolume()
+                googleErrors = 0
+                val list = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?: arrayListOf()
+                val best = pickBestResult(list)
+                if (best.isBlank()) { onGoogleNoSpeech(); return }
+                awaitingCommandUntil = 0
+                val rest = afterWake(best)
+                val command = if (rest != null && rest.length >= 3) rest
+                    else best.lowercase(Locale.ROOT)
+                executeCommand(command, best)
+            }
+            override fun onError(error: Int) {
+                googleListening = false
+                restoreBeepVolume()
+                if (destroyed || ttsActive || processor.isSpeaking) return
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onGoogleNoSpeech()
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER -> {
+                        // Offline: Vosk fallback hears the command.
+                        googleErrors++
+                        if (googleErrors >= 2) fallbackToVosk()
+                        else handler.postDelayed({ startGoogleListening() }, 600)
+                    }
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                    SpeechRecognizer.ERROR_CLIENT -> {
+                        try { googleRecognizer?.destroy() } catch (e: Exception) {}
+                        googleRecognizer = null
+                        handler.postDelayed({
+                            if (googleWindowActive()) startGoogleListening()
+                            else resumeVosk()
+                        }, 700)
+                    }
+                    else -> {
+                        googleErrors++
+                        if (googleErrors >= 3) fallbackToVosk()
+                        else if (googleWindowActive())
+                            handler.postDelayed({ startGoogleListening() }, 600)
+                        else resumeVosk()
+                    }
+                }
+            }
+        }
+
+    private fun onGoogleNoSpeech() {
+        if (destroyed || ttsActive || processor.isSpeaking) return
+        if (googleWindowActive()) {
+            // Stay in conversation mode, quietly listen again (no beep spam:
+            // music stream muted at each start, restored when ready).
+            handler.postDelayed({ startGoogleListening() }, 450)
+        } else {
+            conversationUntil = 0
+            resumeVosk()
+            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+        }
+    }
+
+    /** Prefer the alternative containing a known command/app/question word. */
+    private fun pickBestResult(list: List<String>): String {
+        val clean = list.map { it.trim() }.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return ""
+        val keys = listOf("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "call",
+            "कॉल", "फोन", "flashlight", "टॉर्च", "खोल", "बंद", "चालू", "खबर",
+            "न्यूज़", "news", "back", "बैक", "गाना", "मौसम", "कौन", "क्या",
+            "कैसे", "कब", "कहाँ", "बताओ", "बताव", "सुनाओ", "सुनाव", "लगाओ", "लगाव")
+        var best = clean[0]
+        var bestScore = -1
+        for (c in clean) {
+            val lower = c.lowercase(Locale.ROOT)
+            var score = 0
+            for (k in keys) if (lower.contains(k)) score++
+            if (score > bestScore) { bestScore = score; best = c }
+        }
+        return best
+    }
+
     override fun onPartialResult(hypothesis: String?) {
         if (hypothesis.isNullOrBlank() || ttsActive || processor.isSpeaking) return
         if (System.currentTimeMillis() < ignoreResultsUntil) return
         try {
             val partial = JSONObject(hypothesis).optString("partial").trim()
-            if (partial.length >= 3 && afterWake(partial) != null) {
+            val rest = if (partial.length >= 3) afterWake(partial) else null
+            if (rest != null) {
                 setStatus("👂 सुन रहा हूँ: “$partial”")
+                // Wake caught mid-sentence: switch to Google NOW so it
+                // hears the actual command that follows, accurately.
+                if (rest.isBlank() && !googleListening &&
+                    System.currentTimeMillis() >= busyUntil) {
+                    conversationUntil = System.currentTimeMillis() + 90000
+                    awaitingCommandUntil = System.currentTimeMillis() + 20000
+                    startGoogleListening()
+                }
             }
         } catch (e: Exception) {}
     }
@@ -327,7 +592,8 @@ class AssistantService : Service(), RecognitionListener {
             if (!destroyed) {
                 try { speechService?.stop() } catch (e: Exception) {}
                 speechService = null
-                startListening()
+                voskRunning = false
+                startListening(greet = false)
             }
         }, 5000)
     }
