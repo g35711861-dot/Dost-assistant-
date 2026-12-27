@@ -145,7 +145,7 @@ class AssistantService : Service(), RecognitionListener {
             speechService?.startListening(this)
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
             // speak() hard-pauses recognition before audio starts (v3.2).
-            processor.speak("हो गया मनीष, तुम्हारा दोस्त चालू हो गया। Hey दोस्त बोलकर काम बोल देना")
+            processor.speak("हे बाबू, मैं आ गई! Hey दोस्त बोलकर काम बोल देना")
         } catch (e: Exception) {
             setStatus("⚠️ Mic शुरू नहीं हो पाया: ${e.message}")
             processor.speak("Mic शुरू नहीं हो पाया। Mic permission देकर फिर चालू कीजिए")
@@ -241,7 +241,7 @@ class AssistantService : Service(), RecognitionListener {
                 // is the command (awaiting window opens in resumeRunnable).
                 awaitingAfterSpeech = true
                 awaitingCommandUntil = 0
-                processor.speak("हाँ मनीष, मैं सुन रहा हूँ, बोलो दोस्त")
+                processor.speak("हे बाबू, क्या काम है आपको?")
             }
             now < awaitingCommandUntil -> {
                 awaitingCommandUntil = 0

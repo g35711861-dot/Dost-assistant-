@@ -82,13 +82,26 @@ class CommandProcessor(private val context: Context) {
                         it.locale?.language == "hi" &&
                         !it.features.contains(android.speech.tts.TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
                     } ?: emptyList()
+                    // Manish wants a sweet female, cheerful voice
+                    // ("मेरी गर्लफ्रेंड के जैसा", calls him बाबू).
+                    // Google Hindi voice ids: hia/hic/hie = female,
+                    // hib/hid/hif = male.
+                    fun femaleScore(name: String): Int {
+                        val n = name.lowercase(Locale.ROOT)
+                        return when {
+                            n.contains("female") -> 3
+                            Regex("hi[-_]in[-_]x[-_]hi[ace]([-_]|$)").containsMatchIn(n) -> 2
+                            n.contains("male") || Regex("hi[-_]in[-_]x[-_]hi[bdf]([-_]|$)").containsMatchIn(n) -> -1
+                            else -> 0
+                        }
+                    }
                     val best = voices.maxWithOrNull(compareBy(
-                        { if (it.name.contains("male", true) && !it.name.contains("female", true)) 1 else 0 },
+                        { femaleScore(it.name) },
                         { it.quality },
                         { if (it.isNetworkConnectionRequired) 1 else 0 }))
                     if (best != null) tts?.voice = best
                 } catch (e: Exception) {}
-                tts?.setPitch(1.12f)
+                tts?.setPitch(1.15f)
                 tts?.setSpeechRate(1.04f)
                 try { tts?.setAudioAttributes(speechAttributes) } catch (e: Exception) {}
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -247,23 +260,23 @@ class CommandProcessor(private val context: Context) {
                 openApp(name); true
             }
                         containsAny(cmd, "कैसे हो", "क्या हाल", "kaise ho", "kya haal", "how are you") -> {
-                speak("मैं एकदम बढ़िया हूँ मनीष, तुम्हारा दोस्त जो हूँ। तुम बताओ, क्या हाल है, कोई काम है तो बोलो"); true
+                speak("मैं एकदम बढ़िया हूँ बाबू! आप बताओ, क्या हाल है, कोई काम है तो बोलो ना"); true
             }
             containsAny(cmd, "धन्यवाद", "thank", "शुक्रिया", "shukriya") -> {
-                speak("अरे इसमें धन्यवाद कैसा मनीष, दोस्त के काम आना ही तो मेरा काम है"); true
+                speak("अरे बाबू, इसमें धन्यवाद कैसा! आपका काम करना ही तो मेरा काम है"); true
             }
             containsAny(cmd, "bye", "अलविदा", "फिर मिलेंगे", "बाय") -> {
-                speak("ठीक है मनीष, फिर मिलेंगे। जब काम हो, Hey दोस्त बोल देना, मैं यहीं हूँ"); true
+                speak("ठीक है बाबू, फिर मिलेंगे! काम हो तो Hey दोस्त बोल देना, मैं यहीं हूँ"); true
             }
             containsAny(cmd, "शुभ प्रभात", "good morning", "सुप्रभात") -> {
-                speak("शुभ प्रभात मनीष! दिन अच्छा जाए तुम्हारा। बताओ, आज क्या काम है"); true
+                speak("शुभ प्रभात बाबू! आपका दिन बहुत अच्छा जाए। बताओ, आज क्या काम है"); true
             }
             containsAny(cmd, "शुभ रात्रि", "good night", "सो जाओ") -> {
-                speak("शुभ रात्रि मनीष, आराम से सोओ। मैं जागकर सुनता रहूँगा, काम हो तो Hey दोस्त बोल देना"); true
+                speak("शुभ रात्रि बाबू, आराम से सोओ। मैं जागकर सुनती रहूँगी, काम हो तो Hey दोस्त बोल देना"); true
             }
             containsAny(cmd, "help", "मदद", "क्या कर सकते", "क्या-क्या") -> { help(); true }
             containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
-                speak("मैं तुम्हारा दोस्त हूँ मनीष, तुम्हारा अपना personal assistant"); true
+                speak("मैं आपकी दोस्त हूँ बाबू, आपकी अपनी personal assistant"); true
             }
             containsAny(cmd, "मेरा नाम") -> { speak("आपका नाम मनीष कुमार वर्मा है"); true }
             containsAny(cmd, "joke", "चुटकुला", "हँसाओ", "हंसाओ") -> { joke(); true }
@@ -375,7 +388,7 @@ class CommandProcessor(private val context: Context) {
         if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
         offlineAnswer(q)?.let { speak(it); return }
         isAnswering = true
-        speak("हाँ दोस्त, एक मिनट, अभी बताता हूँ!")
+        speak("हाँ बाबू, एक मिनट, अभी बताती हूँ!")
         Thread {
             val answer = try {
                 wikiAnswer("hi", cleanQuestion(q))
@@ -509,7 +522,7 @@ class CommandProcessor(private val context: Context) {
             }
             if (id == null) { speak("इस phone में flashlight नहीं मिली"); return }
             cm.setTorchMode(id, on)
-            speak(if (on) "हो गया दोस्त, flashlight चालू कर दी" else "हो गया दोस्त, flashlight बंद कर दी")
+            speak(if (on) "हो गया बाबू, flashlight चालू कर दी" else "हो गया बाबू, flashlight बंद कर दी")
         } catch (e: Exception) {
             speak("Flashlight चालू नहीं हो पाई")
         }
@@ -562,7 +575,7 @@ class CommandProcessor(private val context: Context) {
             }
             else -> {
                 val (foundName, number, _) = matches[0]
-                speak("ठीक है मनीष, $foundName को call कर रहा हूँ")
+                speak("ठीक है बाबू, $foundName को call कर रही हूँ")
                 try {
                     context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
