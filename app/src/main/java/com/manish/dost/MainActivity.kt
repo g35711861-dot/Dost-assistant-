@@ -245,9 +245,40 @@ class MainActivity : Activity() {
                 startAssistant()
             }
         })
+
+        // v4.4 free AI brain: user's own free Gemini key, phone only.
+        layout.addView(label("🧠 मुफ़्त AI दिमाग़ (Gemini) — चाबी सिर्फ़ इसी phone में रहेगी", 16f,
+            Color.parseColor("#A5F3FC")))
+        val keyField = EditText(this).apply {
+            hint = "यहाँ मुफ़्त AI चाबी paste करो"
+            setText(namePrefs.getString("gemini_api_key", "") ?: "")
+            setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#67E8F9"))
+            background = panelBg(); setPadding(28, 26, 28, 26); textSize = 15f
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 10, 0, 0) }
+        }
+        layout.addView(keyField)
+        layout.addView(hudButton("8. मुफ़्त AI चाबी save करो") {
+            val k = keyField.text.toString().trim()
+            if (k.length < 10) toast("पहले चाबी paste करो")
+            else {
+                namePrefs.edit().putString("gemini_api_key", k).apply()
+                toast("हो गया! अब दोस्त हर सवाल का जवाब सोचकर देगी")
+            }
+        })
+        layout.addView(hudButton("9. मुफ़्त चाबी लो (Google AI Studio खोलो)") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://aistudio.google.com/apikey")))
+                toast("वहाँ Get API key दबाकर चाबी बनाओ, copy करके ऊपर paste करो")
+            } catch (e: Exception) { toast("Browser में aistudio.google.com/apikey खोलो") }
+        })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v4.2 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("दोस्त Assistant v4.4 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 

@@ -66,6 +66,8 @@ class CommandProcessor(private val context: Context) {
     private var audioFocusRequest: AudioFocusRequest? = null
     @Volatile private var torchOn = false
     private var torchCallbackRegistered = false
+    // v4.4 free AI brain (Gemini, user's own free key, phone-only storage)
+    private val aiHistory = mutableListOf<Pair<String,String>>()
 
     private val speechAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -290,6 +292,7 @@ class CommandProcessor(private val context: Context) {
         // call करूँ?" because कौन misheard as कॉल/काल triggered fuzzy call
         // intent and loose contact matching invented a person. Questions
         // route to Q&A/news BEFORE any contact matching, always.
+        if (isComplexTask(cmd)) { planTask(cmd); return true }
         if (isQuestion(cmd)) {
             when {
                 containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज") ->
@@ -773,7 +776,8 @@ class CommandProcessor(private val context: Context) {
                 val topic = cleanQuestion(q)
                 val sentences = if (study) 5 else 2
                 val maxChars = if (study) 650 else 240
-                answer = wikiAnswer("hi", topic, sentences, maxChars)
+                answer = geminiAnswer(q, study)
+                    ?: wikiAnswer("hi", topic, sentences, maxChars)
                     ?: wikiAnswer("hi", q, sentences, maxChars)
                     ?: duckAnswer(q, maxChars)
                     ?: duckLiteAnswer(q, maxChars)
@@ -788,7 +792,8 @@ class CommandProcessor(private val context: Context) {
             else if (!hasInternet())
                 speak("दोस्त, phone में internet नहीं चल रहा, इसलिए जवाब नहीं ला पाई")
             else {
-                speak("दोस्त, बोलकर जवाब नहीं मिला, screen पर search खोल दिया है, वहाँ जवाब दिखेगा")
+                speak("दोस्त, बोलकर जवाब नहीं मिला, screen पर search खोल दिया है, वहाँ जवाब दिखेगा" +
+                    aiKeyHintOnce())
                 try {
                     context.startActivity(Intent(Intent.ACTION_VIEW,
                         Uri.parse("https://www.google.com/search?q=" +
@@ -958,6 +963,116 @@ class CommandProcessor(private val context: Context) {
             "when is", "where is", "tell me", "के बारे में")
         for (w in drop) t = t.replace(" $w ", " ")
         return t.replace(Regex("\\s+"), " ").trim().ifBlank { q }
+    }
+
+
+    // ---------------- Free AI brain: Gemini (v4.4) ----------------
+    // Key is the USER's own free key from Google AI Studio, pasted in
+    // the app, stored only in this phone's SharedPreferences. Never
+    // hardcoded, never in the repo. No key -> Wikipedia/DDG fallback.
+    private fun geminiKey(): String? =
+        profilePrefs.getString("gemini_api_key", null)?.trim()?.takeIf { it.length > 10 }
+
+    private fun aiKeyHintOnce(): String {
+        if (geminiKey() != null) return ""
+        if (profilePrefs.getBoolean("ai_hint_shown", false)) return ""
+        profilePrefs.edit().putBoolean("ai_hint_shown", true).apply()
+        return "। दोस्त, app में मुफ़्त AI चाबी डाल दो तो मैं हर सवाल का जवाब खुद सोचकर दूँगी"
+    }
+
+    private fun isComplexTask(cmd: String): Boolean =
+        containsAny(cmd, "pan card", "पैन कार्ड", "आवेदन", "apply", "form भर",
+            "फॉर्म भर", "योजना", "सरकारी काम", "नौकरी के लिए", "job के लिए",
+            "registration कर", "रजिस्ट्रेशन", "certificate बन", "प्रमाण पत्र",
+            "online भर", "website पर जाकर", "वेबसाइट पर जाकर") &&
+        containsAny(cmd, "करो", "कर दो", "बनाओ", "भर दो", "चाहिए", "help", "मदद")
+
+    /** Complex task: AI breaks it into steps, speaks the plan, and asks
+     *  approval before anything sensitive (submit/payment/OTP). */
+    private fun planTask(cmd: String) {
+        isAnswering = true; answeringSince = System.currentTimeMillis()
+        speak("हाँ @NAME@, इसका plan बनाती हूँ, एक मिनट!")
+        Thread {
+            var plan: String? = null
+            try {
+                plan = geminiAnswer(
+                    "काम: $cmd\nइस काम को छोटे-छोटे steps में तोड़कर आसान Hindi में plan बताओ। " +
+                    "बताओ कौन सी official website/app लगेगी, क्या जानकारी/दस्तावेज़ चाहिए, " +
+                    "और कहाँ मेरी permission लगेगी। खुद form submit/payment/OTP का दावा मत करो।", true)
+            } catch (t: Throwable) { plan = null }
+            finally { isAnswering = false; answeringSince = 0L }
+            if (plan != null) speak(plan +
+                "। दोस्त, आगे बढ़ूँ तो बोलो, submit या payment से पहले आपकी permission लूँगी")
+            else speak("दोस्त, इस बड़े काम के लिए app में मुफ़्त AI चाबी डाल दो, " +
+                "फिर मैं पूरा plan बनाकर step-by-step करवाऊँगी" + aiKeyHintOnce())
+        }.start()
+    }
+
+    private fun geminiAnswer(question: String, study: Boolean): String? {
+        val key = geminiKey() ?: return null
+        if (!hasInternet()) return null
+        val name = savedName() ?: "दोस्त"
+        val system = "तुम दोस्त हो, $name की प्यारी personal AI assistant। " +
+            "हमेशा आसान Hindi में, दोस्त की तरह बोलो। जवाब बोलकर सुनाया जाएगा, " +
+            "इसलिए markdown, bullet, emoji मत लिखो। " +
+            (if (study) "पढ़ाई का सवाल है, आसान भाषा में समझाकर 4-6 वाक्यों में जवाब दो। "
+             else "2-3 छोटे वाक्यों में सीधा जवाब दो। ") +
+            "पता न हो तो साफ़ कहो, झूठ मत बनाओ।"
+        val contents = JSONArray()
+        synchronized(aiHistory) {
+            for ((role, text) in aiHistory.takeLast(6)) {
+                contents.put(JSONObject().put("role", role).put("parts",
+                    JSONArray().put(JSONObject().put("text", text))))
+            }
+        }
+        contents.put(JSONObject().put("role", "user").put("parts",
+            JSONArray().put(JSONObject().put("text", question))))
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts",
+                JSONArray().put(JSONObject().put("text", system))))
+            .put("contents", contents)
+            .put("generationConfig", JSONObject()
+                .put("temperature", 0.7).put("maxOutputTokens", 600))
+        for (model in listOf("gemini-2.5-flash", "gemini-2.0-flash")) {
+            val resp = httpPostJson(
+                "https://generativelanguage.googleapis.com/v1beta/models/" +
+                    model + ":generateContent",
+                body.toString(), key) ?: continue
+            try {
+                val text = JSONObject(resp).optJSONArray("candidates")
+                    ?.optJSONObject(0)?.optJSONObject("content")
+                    ?.optJSONArray("parts")?.optJSONObject(0)
+                    ?.optString("text")?.trim()
+                if (!text.isNullOrBlank()) {
+                    val clean = text.replace(Regex("[*#_`]"), "")
+                        .replace(Regex("\\s+"), " ").trim()
+                    synchronized(aiHistory) {
+                        aiHistory.add("user" to question)
+                        aiHistory.add("model" to clean)
+                        while (aiHistory.size > 12) aiHistory.removeAt(0)
+                    }
+                    return clean.take(900)
+                }
+            } catch (e: Exception) {}
+        }
+        return null
+    }
+
+    private fun httpPostJson(url: String, json: String, apiKey: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = URL(url).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 8000; conn.readTimeout = 20000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("x-goog-api-key", apiKey)
+            conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) null
+            else conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+                .take(200000)
+        } catch (e: Exception) { null }
+        finally { try { conn?.disconnect() } catch (e: Exception) {} }
     }
 
     private fun httpGet(url: String): String? {
@@ -2290,7 +2405,7 @@ class CommandProcessor(private val context: Context) {
         if (clock != null && !containsAny(cmd, "timer", "टाइमर")) {
             val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
                 putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE,
-                    AlarmClock.VALUE_ALARM_SEARCH_MODE_TIME)
+                    "android.intent.extra.alarm.SEARCH_MODE_TIME")
                 putExtra(AlarmClock.EXTRA_HOUR, clock.first)
                 putExtra(AlarmClock.EXTRA_MINUTES, clock.second)
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
