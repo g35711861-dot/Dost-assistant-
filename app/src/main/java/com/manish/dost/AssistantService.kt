@@ -284,9 +284,28 @@ class AssistantService : Service() {
         // quiets conversation; "Hey Jarvis" wakes it again. The
         // service itself is never stopped by a tap.
         if (intent?.action == ACTION_STOP) {
-            conversationMode = false
-            setStatus("😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
-            overlay?.state = DostOverlay.State.CALM
+            // v5.2 FULL STOP (button/notification): silence TTS at once
+            // and stay stopped until Manish taps चालू करो. Keeper/boot
+            // respect listening_enabled=false, so it will not restart.
+            setListeningEnabled(this, false)
+            conversationMode = false; busy = false
+            processor.stopSpeaking()
+            streamGeneration++; audioThread?.interrupt(); audioThread = null
+            overlay?.state = DostOverlay.State.OFF; overlay?.hide()
+            setStatus("⏹ JARVIS बंद है — चालू करने के लिए app में हरा “चालू करो” button दबाओ")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_START) {
+            setListeningEnabled(this, true)
+            ensureListening()
+            setStatus("🟢 JARVIS चालू है — “Hey Jarvis” बोलो")
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_SPEAK_TEST) {
+            processor.speak("हैलो दोस्त, मैं JARVIS हूँ। मेरी आवाज़ आ रही है, speaker ठीक है")
+            setStatus("🔊 आवाज़ test: JARVIS बोल रहा है — सुनाई दे तो speaker ठीक है")
             return START_STICKY
         }
         if (intent?.action == ACTION_PAUSE) {
@@ -317,6 +336,7 @@ class AssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!isListeningEnabled(this)) { super.onTaskRemoved(rootIntent); return }
         // Swipe-away must not kill wake listening.
         scheduleRestart(this, 3000)
         try { startForegroundService(Intent(this, AssistantService::class.java)) }
@@ -336,8 +356,12 @@ class AssistantService : Service() {
         overlay?.state = DostOverlay.State.OFF
         overlay?.hide(); overlay = null
         processor.shutdown()
-        if (isListeningEnabled(this)) scheduleRestart(this, 10000)
-        setStatus("🔄 JARVIS खुद फिर चालू हो रहा है — Hey Jarvis के लिए तैयार", notify = false)
+        if (isListeningEnabled(this)) {
+            scheduleRestart(this, 10000)
+            setStatus("🔄 JARVIS खुद फिर चालू हो रहा है — Hey Jarvis के लिए तैयार", notify = false)
+        } else {
+            setStatus("⏹ JARVIS बंद है — चालू करने के लिए app में हरा “चालू करो” button दबाओ", notify = false)
+        }
         super.onDestroy()
     }
 
@@ -481,9 +505,45 @@ class AssistantService : Service() {
                         }
                     }
                     val now = System.currentTimeMillis()
-                    if (ttsActive || processor.isSpeaking || now < ignoreUntil || busy) {
-                        // JARVIS speaking / echo cooldown / one task at a
-                        // time: discard audio, keep stream running.
+                    if (ttsActive || processor.isSpeaking) {
+                        // v5.2 BARGE-IN: mic stays live while JARVIS
+                        // speaks. "चुप रहो" (or a fresh non-echo command)
+                        // stops the reply instantly. Own TTS echo is
+                        // filtered by isEcho + interrupt-phrase checks.
+                        if (voice) utterance.write(chunk)
+                        val ep = try { recognizer.acceptWaveForm(chunk, chunk.size) }
+                            catch (e: Exception) { false }
+                        if (!ep) {
+                            try {
+                                val partial = JSONObject(recognizer.partialResult)
+                                    .optString("partial").trim()
+                                if (partial.isNotBlank() && isInterrupt(partial) &&
+                                    !processor.isEcho(partial)) {
+                                    val a = utterance.toByteArray(); utterance.reset()
+                                    try { recognizer.reset() } catch (e: Exception) {}
+                                    handler.post { interruptSpeech(partial, a, null) }
+                                } else if (partial.isNotBlank() &&
+                                    afterWake(partial)?.let { it.length >= 3 } == true &&
+                                    !processor.isEcho(partial)) {
+                                    val a = utterance.toByteArray(); utterance.reset()
+                                    try { recognizer.reset() } catch (e: Exception) {}
+                                    handler.post { interruptSpeech(partial, a, partial) }
+                                }
+                            } catch (e: Exception) {}
+                        } else {
+                            val ftext = try {
+                                JSONObject(recognizer.result).optString("text").trim()
+                            } catch (e: Exception) { "" }
+                            val a = utterance.toByteArray(); utterance.reset()
+                            if (ftext.isNotBlank() && !processor.isEcho(ftext) &&
+                                (isInterrupt(ftext) || afterWake(ftext) != null ||
+                                    (conversationMode && ftext.length >= 4))) {
+                                handler.post { interruptSpeech(ftext, a, ftext) }
+                            }
+                        }
+                        continue
+                    }
+                    if (now < ignoreUntil || busy) {
                         utterance.reset(); silenceChunks = 0
                         try { recognizer.reset() } catch (e: Exception) {}
                         continue
@@ -616,7 +676,8 @@ class AssistantService : Service() {
                     if (conversationMode) "जागा है — काम सुन रहा है" else "शांत है — Hey Jarvis का इंतज़ार")
                 .putExtra(EXTRA_SOURCE, micSourceName)
                 .putExtra(EXTRA_ERROR, micError)
-                .putExtra(EXTRA_MODEL, modelReady))
+                .putExtra(EXTRA_MODEL, modelReady)
+                .putExtra(EXTRA_REPLY, CommandProcessor.lastReplyText))
         } catch (e: Exception) {}
     }
 
@@ -691,6 +752,23 @@ class AssistantService : Service() {
             "stop listening", "so jao").any { t.contains(it) }
     }
 
+    /** v5.2 barge-in / voice stop words. Excludes device commands
+     *  like "phone बंद करो" / "flashlight बंद करो". */
+    fun isInterrupt(command: String): Boolean {
+        val t = command.lowercase(Locale.ROOT).trim()
+            .trim(',', '।', '.', '!', '?')
+        if (listOf("phone", "फ़ोन", "फोन", "flashlight", "टॉर्च", "लाइट",
+                "music", "गाना", "alarm", "youtube", "whatsapp")
+                .any { t.contains(it) }) return false
+        if (listOf("चुप रहो", "चुप करो", "चुप हो जाओ", "चुप रह", "रुक जाओ",
+                "रुक जा", "रुको", "बंद करो", "बन्द करो", "बंद कर दो",
+                "शांत हो जाओ", "शांत करो", "stop", "chup raho", "ruk jao",
+                "band karo").any { t == it || t.startsWith("$it ") || t.endsWith(" $it") })
+            return true
+        val tokens = t.split(" ").filter { it.isNotBlank() }
+        return tokens.any { it == "चुप" || it == "रुको" } && tokens.size <= 3
+    }
+
     private fun stripWake(command: String): String {
         var cmd = command.trim()
         val re = Regex(
@@ -702,6 +780,29 @@ class AssistantService : Service() {
             cmd = next
         }
         return cmd
+    }
+
+    /** Barge-in: stop reply NOW, then quiet (interrupt word) or take
+     *  the new command in conversation mode. */
+    private fun interruptSpeech(heard: String, audio: ByteArray, commandText: String?) {
+        processor.stopSpeaking()
+        ttsActive = false; busy = false
+        ignoreUntil = 0L
+        lastHeard = heard; broadcastLevel()
+        if (commandText == null || isInterrupt(commandText)) {
+            conversationMode = false
+            overlay?.state = DostOverlay.State.CALM
+            setStatus("🤫 ठीक है, चुप हो गया — “Hey Jarvis” बोलोगे तो फिर सुनूँगा")
+        } else {
+            conversationMode = true
+            overlay?.state = DostOverlay.State.LISTENING
+            setStatus("🎧 रुका — नया काम सुना: $heard")
+            val rest = afterWake(commandText)
+            handleCommandText(
+                if (rest != null && rest.length >= 3) rest
+                else commandText.lowercase(Locale.ROOT), heard, audio,
+                wakeInAudio = rest != null)
+        }
     }
 
     /** One finished utterance from the continuous stream. */
@@ -829,6 +930,13 @@ class AssistantService : Service() {
 
     private fun executeCommand(rawCommand: String, heardFull: String) {
         val command = stripWake(rawCommand)
+        if (isInterrupt(command)) {
+            // Voice stop: silence + quiet pause; wake word resumes.
+            processor.stopSpeaking(); busy = false; conversationMode = false
+            overlay?.state = DostOverlay.State.CALM
+            setStatus("🤫 ठीक है, चुप हो गया — “Hey Jarvis” बोलोगे तो फिर सुनूँगा")
+            return
+        }
         if (command.isBlank()) {
             conversationMode = true
             processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
@@ -917,6 +1025,9 @@ class AssistantService : Service() {
         val wake = PendingIntent.getService(this, 3,
             Intent(this, AssistantService::class.java).setAction(ACTION_WAKE),
             PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 4,
+            Intent(this, AssistantService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channelId)
             .setContentTitle("JARVIS").setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
@@ -924,6 +1035,7 @@ class AssistantService : Service() {
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "शांत करो", pause)
             .addAction(android.R.drawable.ic_btn_speak_now, "जागो", wake)
+            .addAction(android.R.drawable.ic_lock_power_off, "⏹ बंद करो", stop)
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
@@ -933,6 +1045,8 @@ class AssistantService : Service() {
         const val ACTION_WAKE = "com.manish.dost.WAKE"
                 const val ACTION_STATUS = "com.manish.dost.STATUS"
         const val ACTION_MIC_TEST = "com.manish.dost.MIC_TEST"
+        const val ACTION_START = "com.manish.dost.START"
+        const val ACTION_SPEAK_TEST = "com.manish.dost.SPEAK_TEST"
         const val ACTION_LEVEL = "com.manish.dost.LEVEL"
         const val EXTRA_STATUS = "status"
         const val EXTRA_LEVEL = "level"
@@ -942,6 +1056,7 @@ class AssistantService : Service() {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_ERROR = "error"
         const val EXTRA_MODEL = "model"
+        const val EXTRA_REPLY = "reply"
         // v5.2 live hearing state for the app panel.
         @Volatile var micLevel: Int = 0
         @Volatile var micRms: Double = 0.0
@@ -968,6 +1083,14 @@ class AssistantService : Service() {
                     p.edit().putBoolean("listening_enabled", true)
                         .putBoolean("migrated_v51", true).apply()
                 }
+            } catch (e: Exception) {}
+        }
+
+        fun setListeningEnabled(context: Context, enabled: Boolean) {
+            try {
+                alwaysOnPrefs(context).edit()
+                    .putBoolean("listening_enabled", enabled)
+                    .putBoolean("migrated_v51", true).apply()
             } catch (e: Exception) {}
         }
 

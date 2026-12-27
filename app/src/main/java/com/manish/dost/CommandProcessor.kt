@@ -138,7 +138,10 @@ class CommandProcessor(private val context: Context) {
                     onSpeechFinished?.invoke()
                 }
             } else {
-                // TTS failed: never leave the recognizer paused forever.
+                // TTS failed: never leave the recognizer paused forever,
+                // and never queue speech that will never play.
+                pendingSpeech.clear()
+                lastReplyText = "⚠️ आवाज़ (TTS) चालू नहीं हुई — phone Settings में Google TTS Hindi voice check करो"
                 isSpeaking = false; lastSpeechEndedAt = System.currentTimeMillis()
                 onSpeechFinished?.invoke()
             }
@@ -181,6 +184,7 @@ class CommandProcessor(private val context: Context) {
         synchronized(activeUtterances) { activeUtterances.add(id) }
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
         val result = tts?.speak(text, TextToSpeech.QUEUE_ADD, params, id)
         if (result == TextToSpeech.ERROR) utteranceFinished(id)
@@ -221,22 +225,49 @@ class CommandProcessor(private val context: Context) {
         }
     } catch (e: Exception) { false }
 
+    /** v5.2 STOP: immediately silence TTS and clear the whole queue. */
+    fun stopSpeaking() {
+        pendingSpeech.clear()
+        synchronized(activeUtterances) { activeUtterances.clear() }
+        try { tts?.stop() } catch (e: Exception) {}
+        if (isSpeaking) {
+            isSpeaking = false
+            lastSpeechEndedAt = System.currentTimeMillis()
+            abandonAudioFocus()
+            try { onSpeechFinished?.invoke() } catch (e: Exception) {}
+        }
+    }
+
     fun speak(rawText: String) {
         // Address: saved profile name, else दोस्त. NEVER @NAME@ (Manish
         // removed it, 27 Dec 2026: "@NAME@ बोलना नहीं है, दोस्त सिर्फ").
-        val text = rawText.replace("@NAME@", savedName() ?: "दोस्त")
+        var text = rawText.replace("@NAME@", savedName() ?: "दोस्त").trim()
+        if (text.isBlank()) return
+        // v5.2: cap reply length — no endless talking/looping speech.
+        if (text.length > 700) text = text.take(700).trim() +
+            "… बस इतना ही दोस्त, और जानना हो तो फिर पूछो"
         val now = System.currentTimeMillis()
         synchronized(recentlySpoken) {
+            // Dedupe: same line again within 10 s is never re-spoken.
+            if (recentlySpoken.any { it.second == text && now - it.first < 10000 }) return
             recentlySpoken.add(now to text)
             recentlySpoken.removeAll { now - it.first > 20000 }
         }
+        lastReplyText = text
         if (!isSpeaking) {
             isSpeaking = true
             requestAudioFocus()
             // Hard-pause the recognizer BEFORE audio starts (synchronous).
             try { onSpeechStart?.invoke() } catch (e: Exception) {}
         }
-        if (!ttsReady) { pendingSpeech.add(text); return }
+        if (!ttsReady) {
+            if (pendingSpeech.size < 3) pendingSpeech.add(text)
+            return
+        }
+        // Never let a long queue build up behind a reply.
+        synchronized(activeUtterances) {
+            if (activeUtterances.size >= 4) return
+        }
         enqueueSpeech(text)
     }
 
@@ -2618,4 +2649,10 @@ class CommandProcessor(private val context: Context) {
     private fun findContactNumber(name: String): String? =
         findContacts(name).firstOrNull()?.second
 
+
+    companion object {
+        /** Last spoken reply, shown in the app so Manish can verify
+         *  TTS/speaker separately from the mic. */
+        @Volatile var lastReplyText: String = ""
+    }
 }
