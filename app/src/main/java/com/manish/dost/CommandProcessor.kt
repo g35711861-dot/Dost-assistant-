@@ -26,6 +26,7 @@ class CommandProcessor(private val context: Context) {
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val pendingSpeech = mutableListOf<String>()
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
@@ -33,15 +34,22 @@ class CommandProcessor(private val context: Context) {
                 val hindi = Locale("hi", "IN")
                 val result = tts?.setLanguage(hindi)
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts?.language = Locale.ENGLISH
+                    val enIn = tts?.setLanguage(Locale("en", "IN"))
+                    if (enIn == TextToSpeech.LANG_MISSING_DATA || enIn == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts?.language = Locale.ENGLISH
+                    }
                 }
+                tts?.setSpeechRate(1.05f)
                 ttsReady = true
+                val queued = pendingSpeech.toList(); pendingSpeech.clear()
+                queued.forEach { speak(it) }
             }
         }
     }
 
     fun speak(text: String) {
-        if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dost")
+        if (!ttsReady) { pendingSpeech.add(text); return }
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dost")
     }
 
     fun shutdown() {
@@ -51,15 +59,16 @@ class CommandProcessor(private val context: Context) {
     /** Returns true if the text was understood as a command. */
     fun handle(raw: String): Boolean {
         val text = raw.lowercase(Locale.ROOT).trim()
-        val cmd = text
-            .replace("hey dost", "").replace("हे दोस्त", "").replace("हेलो दोस्त", "")
-            .replace("dost", "").replace("दोस्त", "").trim()
+        var cmd = text
+        for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त", "दोस्तो", "दोस्त", "dosto", "dost"))
+            cmd = cmd.replace(w, " ")
+        cmd = cmd.replace(Regex("\\s+"), " ").trim()
 
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
         }
         return when {
-            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "लाइट") -> {
+            containsAny(cmd, "flashlight", "torch", "टॉर्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट") -> {
                 val on = !containsAny(cmd, "off", "band", "बंद", "बुझा")
                 setTorch(on); true
             }
@@ -116,6 +125,57 @@ class CommandProcessor(private val context: Context) {
                 true
             }
             containsAny(cmd, "sms", "message भेज", "मैसेज भेज", "संदेश भेज") -> { sendSms(cmd); true }
+            containsAny(cmd, "मौसम", "weather", "बारिश होगी", "तापमान") -> {
+                val place = extractName(cmd, listOf("मौसम", "weather", "का", "कैसा है", "बताओ", "बारिश होगी", "तापमान"))
+                    .ifBlank { "Giridih Jharkhand" }
+                openUrl("https://www.google.com/search?q=" + Uri.encode("$place weather"),
+                    "$place का मौसम खोल रहा हूँ"); true
+            }
+            containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज") -> {
+                when {
+                    containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड") ->
+                        openUrl("https://www.youtube.com/@ApnaJharkhandNewsOfficial",
+                            "आपका अपना झारखंड न्यूज़ channel खोल रहा हूँ")
+                    containsAny(cmd, "गिरिडीह", "giridih") ->
+                        openUrl("https://www.google.com/search?q=" + Uri.encode("Giridih Jharkhand latest news Hindi"),
+                            "गिरिडीह की ताज़ा खबरें खोल रहा हूँ")
+                    containsAny(cmd, "झारखंड", "jharkhand") ->
+                        openUrl("https://www.google.com/search?q=" + Uri.encode("Jharkhand latest news Hindi"),
+                            "झारखंड की ताज़ा खबरें खोल रहा हूँ")
+                    else -> openUrl("https://news.google.com/topstories?hl=hi&gl=IN",
+                        "आज की बड़ी खबरें खोल रहा हूँ")
+                }; true
+            }
+            containsAny(cmd, "map", "मैप", "रास्ता", "directions", "कैसे जाऊँ", "कैसे जाऊं", "कहाँ है", "कहां है") -> {
+                val place = extractName(cmd, listOf("map पर", "map", "मैप पर", "मैप", "रास्ता बताओ", "रास्ता",
+                    "directions", "कैसे जाऊँ", "कैसे जाऊं", "कहाँ है", "कहां है", "खोलो", "दिखाओ"))
+                if (place.isBlank()) speak("कहाँ का रास्ता बताऊँ, जगह का नाम बोलो")
+                else openUrl("https://www.google.com/maps/search/" + Uri.encode(place),
+                    "$place का map और रास्ता खोल रहा हूँ"); true
+            }
+            containsAny(cmd, "translate", "अनुवाद", "अंग्रेजी में", "अंग्रेज़ी में", "english में") -> {
+                val q = extractName(cmd, listOf("translate करो", "translate", "अनुवाद करो", "अनुवाद",
+                    "अंग्रेजी में", "अंग्रेज़ी में", "english में", "क्या कहते हैं", "बताओ"))
+                if (q.isBlank()) speak("क्या translate करूँ, बोलो")
+                else openUrl("https://translate.google.com/?sl=auto&tl=en&text=" + Uri.encode(q),
+                    "$q का अनुवाद खोल रहा हूँ"); true
+            }
+            containsAny(cmd, "youtube", "यूट्यूब") -> {
+                val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
+                    "यूट्यूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो", "खोलो", "play करो", "play"))
+                if (q.isBlank()) openUrl("https://www.youtube.com", "YouTube खोल रहा हूँ")
+                else searchWeb(q, youtube = true); true
+            }
+            containsAny(cmd, "website", "वेबसाइट", "google खोलो", "facebook", "फेसबुक",
+                "instagram", "इंस्टाग्राम", "whatsapp web") -> {
+                val site = when {
+                    containsAny(cmd, "facebook", "फेसबुक") -> "https://www.facebook.com" to "Facebook खोल रहा हूँ"
+                    containsAny(cmd, "instagram", "इंस्टाग्राम") -> "https://www.instagram.com" to "Instagram खोल रहा हूँ"
+                    containsAny(cmd, "whatsapp web") -> "https://web.whatsapp.com" to "WhatsApp Web खोल रहा हूँ"
+                    else -> "https://www.google.com" to "Google खोल रहा हूँ"
+                }
+                openUrl(site.first, site.second); true
+            }
             containsAny(cmd, "youtube पर", "youtube में") && containsAny(cmd, "search", "ढूंढ", "ढूँढ", "देख") -> {
                 val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "search करो", "search", "ढूंढो", "ढूँढो", "देखो"))
                 searchWeb(q, youtube = true); true
@@ -234,7 +294,8 @@ class CommandProcessor(private val context: Context) {
         "मैं ये कर सकता हूँ: flashlight on-off, phone lock, किसी को phone लगाना, app खोलना, " +
         "music चलाना, alarm और timer लगाना, समय और तारीख बताना, battery बताना, " +
         "volume और brightness बदलना, camera खोलना, Google और YouTube पर search, " +
-        "SMS भेजना, notification पढ़ना और चुटकुला सुनाना। बस बोलिए, Hey दोस्त")
+        "SMS भेजना, notification पढ़ना, मौसम और खबरें खोलना, map पर रास्ता, translate, " +
+        "YouTube और website खोलना और चुटकुला सुनाना। बस बोलिए")
 
     private fun joke() {
         val jokes = listOf(
@@ -342,6 +403,14 @@ class CommandProcessor(private val context: Context) {
             context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             speak(message)
         } catch (e: Exception) { speak("Settings खुल नहीं पाई") }
+    }
+
+    private fun openUrl(url: String, message: String) {
+        speak(message)
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { speak("Internet या browser नहीं मिला, online काम नहीं हो पाया") }
     }
 
     private fun searchWeb(query: String, youtube: Boolean) {

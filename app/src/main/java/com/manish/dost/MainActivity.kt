@@ -3,71 +3,224 @@ package com.manish.dost
 import android.Manifest
 import android.app.Activity
 import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
+import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.min
+
+/** Jarvis-style HUD: dark navy, glowing cyan rings, central mic core. */
+class HudView(context: Context) : View(context) {
+    var active = false
+        set(v) { field = v; invalidate() }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onMeasure(w: Int, h: Int) {
+        val size = min(MeasureSpec.getSize(w), 720)
+        setMeasuredDimension(size, size)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f; val cy = height / 2f
+        val r = min(width, height) / 2f - 12f
+        val cyan = Color.parseColor("#22D3EE")
+        val blue = Color.parseColor("#0EA5E9")
+        val dim = Color.parseColor("#164E63")
+
+        // Glow halo
+        paint.style = Paint.Style.FILL
+        paint.color = if (active) Color.argb(70, 34, 211, 238) else Color.argb(35, 14, 165, 233)
+        canvas.drawCircle(cx, cy, r * 0.98f, paint)
+        paint.color = Color.parseColor("#04121F")
+        canvas.drawCircle(cx, cy, r * 0.86f, paint)
+
+        // Concentric rings + arcs
+        paint.style = Paint.Style.STROKE
+        val rings = listOf(0.86f to 5f, 0.74f to 3f, 0.62f to 6f, 0.50f to 2.5f)
+        for ((frac, wdt) in rings) {
+            paint.strokeWidth = wdt; paint.color = cyan
+            canvas.drawCircle(cx, cy, r * frac, paint)
+        }
+        paint.strokeWidth = 10f; paint.color = blue; paint.strokeCap = Paint.Cap.ROUND
+        val arc = RectF(cx - r * 0.80f, cy - r * 0.80f, cx + r * 0.80f, cy + r * 0.80f)
+        canvas.drawArc(arc, -60f, 110f, false, paint)
+        canvas.drawArc(arc, 130f, 80f, false, paint)
+        paint.strokeWidth = 7f; paint.color = cyan
+        val arc2 = RectF(cx - r * 0.56f, cy - r * 0.56f, cx + r * 0.56f, cy + r * 0.56f)
+        canvas.drawArc(arc2, 20f, 140f, false, paint)
+        canvas.drawArc(arc2, 220f, 90f, false, paint)
+
+        // Tick marks
+        paint.strokeWidth = 3f; paint.color = dim
+        for (i in 0 until 36) {
+            val a = Math.toRadians(i * 10.0)
+            val inner = r * 0.88f; val outer = r * (if (i % 3 == 0) 0.96f else 0.92f)
+            canvas.drawLine(
+                cx + (inner * Math.cos(a)).toFloat(), cy + (inner * Math.sin(a)).toFloat(),
+                cx + (outer * Math.cos(a)).toFloat(), cy + (outer * Math.sin(a)).toFloat(), paint)
+        }
+
+        // Core
+        paint.style = Paint.Style.FILL
+        paint.color = if (active) Color.parseColor("#083344") else Color.parseColor("#0B2536")
+        canvas.drawCircle(cx, cy, r * 0.42f, paint)
+        paint.style = Paint.Style.STROKE; paint.strokeWidth = 4f; paint.color = cyan
+        canvas.drawCircle(cx, cy, r * 0.42f, paint)
+
+        paint.style = Paint.Style.FILL; paint.color = Color.WHITE
+        paint.textAlign = Paint.Align.CENTER; paint.typeface = Typeface.DEFAULT_BOLD
+        paint.textSize = r * 0.30f
+        canvas.drawText("🎙", cx, cy + r * 0.02f, paint)
+        paint.textSize = r * 0.11f; paint.color = cyan
+        canvas.drawText(if (active) "सुन रहा हूँ" else "दबाकर चालू करें", cx, cy + r * 0.24f, paint)
+    }
+}
 
 class MainActivity : Activity() {
+    private lateinit var statusView: TextView
+    private lateinit var hud: HudView
+    private var running = false
+    private var processor: CommandProcessor? = null
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let { statusView.text = it }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val bg = Color.parseColor("#020B18")
+        val cyan = Color.parseColor("#22D3EE")
+        val panel = Color.parseColor("#0A1F33")
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 48)
-            gravity = Gravity.CENTER_HORIZONTAL
+        fun panelBg(): GradientDrawable = GradientDrawable().apply {
+            setColor(panel); cornerRadius = 28f; setStroke(3, cyan)
         }
-
-        fun title(text: String, size: Float) = TextView(this).apply {
-            this.text = text; textSize = size; gravity = Gravity.CENTER
-            setPadding(0, 16, 0, 16)
+        fun label(text: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+            this.text = text; textSize = size; setTextColor(color); gravity = Gravity.CENTER
+            setPadding(24, 14, 24, 14)
         }
-        fun button(text: String, action: () -> Unit) = Button(this).apply {
-            this.text = text; textSize = 18f
+        fun hudButton(text: String, action: () -> Unit) = Button(this).apply {
+            this.text = text; textSize = 16f; setTextColor(Color.WHITE)
+            background = panelBg(); isAllCaps = false
+            setPadding(20, 26, 20, 26)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 10, 0, 10) }
             setOnClickListener { action() }
         }
 
-        layout.addView(title("🎙️ दोस्त Assistant", 30f))
-        layout.addView(title(
-            "पहले नीचे वाली permissions दे दीजिए, फिर “सुनना शुरू करो” दबाकर बोलिए:\n\n" +
-            "• Hey दोस्त, flashlight on करो\n" +
-            "• Hey दोस्त, मेरा phone lock करो\n" +
-            "• Hey दोस्त, मम्मी को phone लगाओ\n" +
-            "• Hey दोस्त, WhatsApp खोलो\n" +
-            "• Hey दोस्त, music चलाओ", 17f))
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(40, 56, 40, 48)
+            gravity = Gravity.CENTER_HORIZONTAL; setBackgroundColor(bg)
+        }
 
-        layout.addView(button("1. Mic, Contacts, Call permission दो") { requestPermissions() })
-        layout.addView(button("2. Phone lock के लिए Device Admin चालू करो") { enableDeviceAdmin() })
-        layout.addView(button("3. Battery restriction हटाओ (background के लिए)") { requestBatteryExemption() })
-        layout.addView(button("▶ सुनना शुरू करो") { startAssistant() })
-        layout.addView(button("⏹ सुनना बंद करो") {
-            stopService(Intent(this, AssistantService::class.java))
-            toast("दोस्त बंद हो गया")
+        layout.addView(label("◈ दोस्त  JARVIS ◈", 30f, cyan).apply {
+            typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f
         })
+        layout.addView(label("बोलिए — wake word ज़रूरी नहीं, सीधे command भी चलेगा", 15f,
+            Color.parseColor("#A5F3FC")))
 
-        setContentView(ScrollView(this).apply { addView(layout) })
+        hud = HudView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(680, 680)
+            setOnClickListener { if (running) stopAssistant() else startAssistant() }
+        }
+        layout.addView(hud)
+
+        statusView = label(AssistantService.lastStatus, 18f, Color.parseColor("#E0F2FE")).apply {
+            background = panelBg()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 8, 0, 18) }
+        }
+        layout.addView(statusView)
+
+        // Command chips — tap runs the command directly.
+        val chips = GridLayout(this).apply { columnCount = 3 }
+        val chipData = listOf(
+            "🔦 Flashlight" to "flashlight on करो",
+            "🔒 Lock" to "phone lock करो",
+            "📞 Call" to "मम्मी को phone लगाओ",
+            "💬 WhatsApp" to "whatsapp खोलो",
+            "🎵 Music" to "music चलाओ",
+            "🕐 समय" to "कितने बजे हैं",
+            "🌦 मौसम" to "गिरिडीह का मौसम बताओ",
+            "📰 खबर" to "झारखंड की खबर दिखाओ",
+            "▶ YouTube" to "youtube खोलो"
+        )
+        for ((name, cmd) in chipData) {
+            chips.addView(Button(this).apply {
+                text = name; textSize = 15f; setTextColor(Color.WHITE)
+                background = panelBg(); isAllCaps = false
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = 0; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(6, 6, 6, 6)
+                }
+                setOnClickListener {
+                    if (processor == null) processor = CommandProcessor(this@MainActivity)
+                    statusView.text = "▶ $cmd"
+                    processor?.handle(cmd)
+                }
+            })
+        }
+        layout.addView(chips)
+
+        layout.addView(label(
+            "उदाहरण: “flashlight on करो” • “WhatsApp खोलो” • “कितने बजे हैं”\n" +
+            "या “Hey दोस्त, मम्मी को phone लगाओ”", 15f, Color.parseColor("#A5F3FC")))
+
+        layout.addView(hudButton("1. Mic, Contacts, Call permission दो") { requestPermissions() })
+        layout.addView(hudButton("2. Phone lock के लिए Device Admin चालू करो") { enableDeviceAdmin() })
+        layout.addView(hudButton("3. Battery restriction हटाओ (background के लिए)") { requestBatteryExemption() })
+        layout.addView(hudButton("▶ सुनना शुरू करो") { startAssistant() })
+        layout.addView(hudButton("⏹ सुनना बंद करो") { stopAssistant() })
+        layout.addView(label("दोस्त Assistant v2.0 • Jarvis HUD", 13f, Color.parseColor("#67E8F9")))
+
+        setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val filter = IntentFilter(AssistantService.ACTION_STATUS)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(statusReceiver, filter)
+        statusView.text = AssistantService.lastStatus
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(statusReceiver) } catch (e: Exception) {}
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
     private fun requestPermissions() {
         val perms = mutableListOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.SEND_SMS
-        )
+            Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS)
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         requestPermissions(perms.toTypedArray(), 1)
     }
@@ -76,12 +229,11 @@ class MainActivity : Activity() {
         val admin = ComponentName(this, DostDeviceAdminReceiver::class.java)
         val dpm = getSystemService(DevicePolicyManager::class.java)
         if (dpm.isAdminActive(admin)) { toast("Device Admin पहले से चालू है"); return }
-        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+        startActivity(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
             putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
             putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
                 "“Hey दोस्त, phone lock करो” command के लिए यह permission चाहिए।")
-        }
-        startActivity(intent)
+        })
     }
 
     private fun requestBatteryExemption() {
@@ -99,12 +251,19 @@ class MainActivity : Activity() {
 
     private fun startAssistant() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toast("पहले mic permission दो")
-            requestPermissions()
-            return
+            toast("पहले mic permission दो"); requestPermissions(); return
         }
         val intent = Intent(this, AssistantService::class.java)
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-        toast("दोस्त सुन रहा है — बोलिए “Hey दोस्त”")
+        running = true; hud.active = true
+        statusView.text = "🎧 सुन रहा हूँ… बोलिए: flashlight on करो"
+        toast("दोस्त सुन रहा है — बोलिए")
+    }
+
+    private fun stopAssistant() {
+        stopService(Intent(this, AssistantService::class.java))
+        running = false; hud.active = false
+        statusView.text = "⏹ दोस्त बंद है — बीच वाले गोले को दबाकर चालू करें"
+        toast("दोस्त बंद हो गया")
     }
 }
