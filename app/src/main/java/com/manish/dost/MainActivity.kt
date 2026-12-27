@@ -229,9 +229,25 @@ class MainActivity : Activity() {
                 }
             }
         })
+        layout.addView(hudButton("7. दूसरे app के ऊपर दिखाओ (floating icon)") {
+            if (Build.VERSION.SDK_INT >= 23 &&
+                !Settings.canDrawOverlays(this)) {
+                try {
+                    startActivity(Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")))
+                    toast("वहाँ दोस्त को allow करो — किनारे पर छोटा glowing icon आएगा")
+                } catch (e: Exception) {
+                    toast("Settings > Apps > दोस्त > दूसरे app के ऊपर दिखाओ चालू करो")
+                }
+            } else {
+                toast("Floating icon पहले से चालू है")
+                startAssistant()
+            }
+        })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v3.9 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("दोस्त Assistant v4.1 • Jarvis HUD • Hey दोस्त बोलो, काम बोलो", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
@@ -264,6 +280,11 @@ class MainActivity : Activity() {
         statusView.text = AssistantService.lastStatus
         running = AssistantService.isRunning
         hud.active = running
+        // v4.1: every app open/resume re-asserts listening (starting an
+        // already-running service is harmless; a stale isRunning flag
+        // must never leave दोस्त deaf until a circle tap).
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED) startAssistant()
     }
 
     override fun onPause() {

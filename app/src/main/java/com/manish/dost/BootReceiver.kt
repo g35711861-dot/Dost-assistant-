@@ -14,7 +14,8 @@ class BootReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
             action != Intent.ACTION_MY_PACKAGE_REPLACED &&
-            action != "android.intent.action.QUICKBOOT_POWERON") return
+            action != "android.intent.action.QUICKBOOT_POWERON" &&
+            action != Intent.ACTION_USER_PRESENT) return
         try {
             val svc = Intent(context, AssistantService::class.java)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(svc)
