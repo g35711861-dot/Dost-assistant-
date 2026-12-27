@@ -217,6 +217,18 @@ class MainActivity : Activity() {
                 toast("हो गया! अब दोस्त आपको $n बोलेगी")
             }
         })
+        layout.addView(hudButton("6. दोस्त को Default Assistant बनाओ (Settings)") {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS))
+            } catch (e: Exception) {
+                try {
+                    startActivity(Intent(
+                        android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                } catch (e2: Exception) {
+                    toast("Settings > Default apps > Digital assistant में दोस्त चुनो")
+                }
+            }
+        })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
         layout.addView(label("दोस्त Assistant v3.3 • Jarvis HUD • offline Hindi voice", 13f, Color.parseColor("#67E8F9")))

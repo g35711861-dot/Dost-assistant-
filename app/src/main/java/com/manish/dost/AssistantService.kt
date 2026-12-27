@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.PowerManager
 import android.speech.RecognitionListener as AndroidRecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -76,6 +77,7 @@ class AssistantService : Service(), RecognitionListener {
     private var googleErrors = 0
     private var googleAvailable: Boolean? = null
     private var savedMusicVolume = -1
+    private var wakeLock: PowerManager.WakeLock? = null
     private val resumeRunnable: Runnable = object : Runnable {
         override fun run() {
             if (destroyed || processor.isSpeaking) return
@@ -145,6 +147,13 @@ class AssistantService : Service(), RecognitionListener {
         processor.onSpeechStart = { onSpeechStart() }
         processor.onSpeechFinished = { handler.post { onSpeechFinished() } }
         startForeground(NOTIFICATION_ID, buildNotification("दोस्त तैयार हो रहा है…"))
+        try {
+            // Keep CPU awake so "हे दोस्त" is heard with screen off.
+            wakeLock = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dost:listening")
+            wakeLock?.setReferenceCounted(false)
+            wakeLock?.acquire()
+        } catch (e: Exception) {}
         setStatus("⏳ दोस्त तैयार हो रहा है (पहली बार थोड़ा समय लगेगा)…")
         // Unpack bundled Hindi model from assets, then start continuous listening.
         StorageService.unpack(this, "model-hi", "model",
@@ -161,6 +170,15 @@ class AssistantService : Service(), RecognitionListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_WAKE) {
+            // Default-assistant invocation (assist gesture / power button /
+            // locked screen): straight into conversation mode, listen now.
+            conversationMode = true
+            conversationUntil = Long.MAX_VALUE / 2
+            if (model != null && !ttsActive && !processor.isSpeaking) {
+                processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
+            }
+        }
         return START_STICKY
     }
 
@@ -177,6 +195,8 @@ class AssistantService : Service(), RecognitionListener {
         try { speechService?.shutdown() } catch (e: Exception) {}
         speechService = null
         try { model?.close() } catch (e: Exception) {}
+        try { wakeLock?.release() } catch (e: Exception) {}
+        wakeLock = null
         processor.shutdown()
         setStatus("⏹ दोस्त बंद है — चालू करने के लिए बीच वाला गोला दबाइए", notify = false)
         super.onDestroy()
@@ -638,6 +658,7 @@ class AssistantService : Service(), RecognitionListener {
 
     companion object {
         const val ACTION_STOP = "com.manish.dost.STOP"
+        const val ACTION_WAKE = "com.manish.dost.WAKE"
         const val ACTION_STATUS = "com.manish.dost.STATUS"
         const val EXTRA_STATUS = "status"
         const val EXTRA_CONTINUOUS = "continuous"
