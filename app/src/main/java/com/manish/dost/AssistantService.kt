@@ -423,7 +423,7 @@ class AssistantService : Service(), RecognitionListener {
                         RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
-                    putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES,
+                    putExtra("android.speech.extra.ADDITIONAL_LANGUAGES",
                         arrayOf("en-IN", "hi-IN"))
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
