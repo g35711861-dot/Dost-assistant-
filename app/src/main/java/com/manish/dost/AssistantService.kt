@@ -58,6 +58,11 @@ class AssistantService : Service(), RecognitionListener {
     // time; after that commands work WITHOUT wake word for a window
     // refreshed after every command, like Google Assistant.
     @Volatile private var conversationUntil = 0L
+    // v3.6: conversation mode is INDEFINITE once woken. The old 45/90s
+    // window expired during silence/Google re-listen cycles (each restart
+    // did not refresh it), forcing "hey दोस्त" again and again.
+    @Volatile private var conversationMode = false
+    private var noSpeechStreak = 0
     private var lastCommandText = ""
     private var lastCommandAt = 0L
     // v3.5 hybrid recognition: Vosk small Hindi hears English app names
@@ -91,10 +96,10 @@ class AssistantService : Service(), RecognitionListener {
             awaitingCommandUntil = now + 20000
             setStatus("🎧 हाँ दोस्त, बोलिए…")
             startGoogleListening()
-        } else if (conversationUntil > 0L) {
-            // Conversation mode: Google hears the next command, no wake
-            // word needed; window refreshed after every command.
-            conversationUntil = now + 45000
+        } else if (conversationMode) {
+            // Conversation mode (indefinite): Google hears the next
+            // command, no wake word needed, ever, until "सो जाओ".
+            conversationUntil = Long.MAX_VALUE / 2
             setStatus("🎧 सुन रहा हूँ — काम बोलिए, Hey दोस्त ज़रूरी नहीं")
             startGoogleListening()
         } else {
@@ -241,7 +246,21 @@ class AssistantService : Service(), RecognitionListener {
         return null
     }
 
+    private fun isStopListening(command: String): Boolean {
+        val t = command.lowercase(Locale.ROOT)
+        return listOf("सो जाओ", "सुनना बंद", "बंद हो जाओ", "चुप हो जाओ",
+            "stop listening", "so jao").any { t.contains(it) }
+    }
+
     private fun executeCommand(command: String, heardFull: String) {
+        if (isStopListening(command)) {
+            conversationMode = false
+            conversationUntil = 0
+            awaitingCommandUntil = 0
+            processor.speak("ठीक है दोस्त, सो रही हूँ। Hey दोस्त बोलोगे तो जाग जाऊँगी")
+            return
+        }
+        conversationMode = true
         val now = System.currentTimeMillis()
         if (command == lastCommandText && now - lastCommandAt < 4000) return
         lastCommandText = command; lastCommandAt = now
@@ -249,7 +268,7 @@ class AssistantService : Service(), RecognitionListener {
         Toast.makeText(this, "सुना: $heardFull", Toast.LENGTH_SHORT).show()
         // Busy from now until TTS actually finishes + cooldown (v3.2).
         busyUntil = Long.MAX_VALUE / 2
-        conversationUntil = now + 90000 // refreshed every command
+        conversationUntil = Long.MAX_VALUE / 2 // indefinite conversation mode
         val handled = try {
             processor.handle(command)
         } catch (t: Throwable) {
@@ -288,7 +307,8 @@ class AssistantService : Service(), RecognitionListener {
                 // unreliable (WhatsApp -> YouTube). Google hears it properly.
                 awaitingAfterSpeech = true
                 awaitingCommandUntil = 0
-                conversationUntil = now + 90000
+                conversationMode = true
+                conversationUntil = Long.MAX_VALUE / 2
                 processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
             }
             rest != null -> {
@@ -296,26 +316,21 @@ class AssistantService : Service(), RecognitionListener {
                 // is the command (awaiting window opens in resumeRunnable).
                 awaitingAfterSpeech = true
                 awaitingCommandUntil = 0
-                conversationUntil = now + 90000
+                conversationMode = true
+                conversationUntil = Long.MAX_VALUE / 2
                 processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
             }
             now < awaitingCommandUntil -> {
                 awaitingCommandUntil = 0
                 executeCommand(clean.lowercase(Locale.ROOT), clean)
             }
-            now < conversationUntil -> {
+            conversationMode -> {
                 // Conversation mode: no wake word needed.
                 executeCommand(clean.lowercase(Locale.ROOT), clean)
             }
-            isClearCommand(clean) && isLowRiskExact(clean) -> {
-                executeCommand(clean.lowercase(Locale.ROOT), clean)
-            }
             isClearCommand(clean) -> {
-                // App/call heard by Vosk may be wrong (WhatsApp->YouTube):
-                // ask once, Google hears the repeat correctly.
-                awaitingAfterSpeech = true
-                conversationUntil = now + 90000
-                processor.speak("फिर से बोलो दोस्त")
+                // Clear commands always work without wake word.
+                executeCommand(clean.lowercase(Locale.ROOT), clean)
             }
             else -> {
                 // Background speech: ignore, keep listening.
@@ -446,15 +461,25 @@ class AssistantService : Service(), RecognitionListener {
     }
 
     private fun fallbackToVosk() {
-        // Google unavailable/offline: Vosk hears the command (old way).
+        // Google unavailable/offline: Vosk hears commands meanwhile, but
+        // conversation mode stays ON and Google is retried periodically.
         awaitingCommandUntil = System.currentTimeMillis() + 20000
         resumeVosk()
         setStatus("🎧 सुन रहा हूँ — काम बोलिए")
+        if (conversationMode) {
+            handler.postDelayed({
+                if (!destroyed && conversationMode && !ttsActive &&
+                    !processor.isSpeaking && !googleListening) {
+                    googleErrors = 0
+                    startGoogleListening()
+                }
+            }, 30000)
+        }
     }
 
     private fun googleWindowActive(): Boolean {
         val now = System.currentTimeMillis()
-        return now < conversationUntil || now < awaitingCommandUntil ||
+        return conversationMode || now < awaitingCommandUntil ||
             processor.awaitingReply
     }
 
@@ -476,6 +501,7 @@ class AssistantService : Service(), RecognitionListener {
                 googleListening = false
                 restoreBeepVolume()
                 googleErrors = 0
+                noSpeechStreak = 0
                 val list = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?: arrayListOf()
@@ -500,7 +526,10 @@ class AssistantService : Service(), RecognitionListener {
                         // Offline: Vosk fallback hears the command.
                         googleErrors++
                         if (googleErrors >= 2) fallbackToVosk()
-                        else handler.postDelayed({ startGoogleListening() }, 600)
+                        else handler.postDelayed({
+                            if (!destroyed && !ttsActive &&
+                                !processor.isSpeaking) startGoogleListening()
+                        }, 600)
                     }
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                     SpeechRecognizer.ERROR_CLIENT -> {
@@ -524,12 +553,16 @@ class AssistantService : Service(), RecognitionListener {
 
     private fun onGoogleNoSpeech() {
         if (destroyed || ttsActive || processor.isSpeaking) return
-        if (googleWindowActive()) {
-            // Stay in conversation mode, quietly listen again (no beep spam:
-            // music stream muted at each start, restored when ready).
-            handler.postDelayed({ startGoogleListening() }, 450)
+        if (conversationMode || googleWindowActive()) {
+            // Indefinite conversation mode: quietly re-listen forever
+            // (gentle backoff, no beep, no prompt, no wake word needed).
+            noSpeechStreak++
+            val delay = if (noSpeechStreak > 6) 1500L else 450L
+            handler.postDelayed({
+                if (!destroyed && !ttsActive && !processor.isSpeaking &&
+                    !googleListening) startGoogleListening()
+            }, delay)
         } else {
-            conversationUntil = 0
             resumeVosk()
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
         }
@@ -566,7 +599,8 @@ class AssistantService : Service(), RecognitionListener {
                 // hears the actual command that follows, accurately.
                 if (rest.isBlank() && !googleListening &&
                     System.currentTimeMillis() >= busyUntil) {
-                    conversationUntil = System.currentTimeMillis() + 90000
+                    conversationMode = true
+                    conversationUntil = Long.MAX_VALUE / 2
                     awaitingCommandUntil = System.currentTimeMillis() + 20000
                     startGoogleListening()
                 }
