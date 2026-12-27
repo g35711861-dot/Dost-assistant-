@@ -49,6 +49,10 @@ class AssistantService : Service(), RecognitionListener {
     @Volatile private var ttsActive = false
     @Volatile private var ignoreResultsUntil = 0L // speech + cooldown + grace
     private var awaitingAfterSpeech = false // wake-only: next sentence = command
+    // Conversation mode (Manish, 27 Dec 2026): हे दोस्त only the FIRST
+    // time; after that commands work WITHOUT wake word for a window
+    // refreshed after every command, like Google Assistant.
+    @Volatile private var conversationUntil = 0L
     private var lastCommandText = ""
     private var lastCommandAt = 0L
     private val resumeRunnable: Runnable = object : Runnable {
@@ -72,8 +76,10 @@ class AssistantService : Service(), RecognitionListener {
             awaitingCommandUntil = now + 12000
             setStatus("🎧 हाँ मनीष, बोलिए…")
         } else {
-            // Silently back to wake listening. No spoken prompt for next task.
-            setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
+            // Silently keep listening: conversation window (45s) accepts
+            // commands without हे दोस्त; no spoken prompt between tasks.
+            if (conversationUntil > 0L) conversationUntil = now + 45000
+            setStatus("🎧 सुन रहा हूँ — काम बोलिए, Hey दोस्त ज़रूरी नहीं")
         }
         }
     }
@@ -211,6 +217,7 @@ class AssistantService : Service(), RecognitionListener {
         Toast.makeText(this, "सुना: $heardFull", Toast.LENGTH_SHORT).show()
         // Busy from now until TTS actually finishes + cooldown (v3.2).
         busyUntil = Long.MAX_VALUE / 2
+        conversationUntil = now + 90000 // refreshed every command
         val handled = try {
             processor.handle(command)
         } catch (t: Throwable) {
@@ -249,17 +256,46 @@ class AssistantService : Service(), RecognitionListener {
                 // is the command (awaiting window opens in resumeRunnable).
                 awaitingAfterSpeech = true
                 awaitingCommandUntil = 0
+                conversationUntil = now + 90000
                 processor.speak("हाँ दोस्त, बोलो, क्या काम है?")
             }
             now < awaitingCommandUntil -> {
                 awaitingCommandUntil = 0
                 executeCommand(clean.lowercase(Locale.ROOT), clean)
             }
+            now < conversationUntil -> {
+                // Conversation mode: no wake word needed.
+                executeCommand(clean.lowercase(Locale.ROOT), clean)
+            }
+            isClearCommand(clean) -> {
+                // Outside window: only a very clear command phrase works
+                // without wake (balances false triggers from background talk).
+                executeCommand(clean.lowercase(Locale.ROOT), clean)
+            }
             else -> {
-                // Background speech without wake word: ignore, keep listening.
+                // Background speech: ignore, keep listening.
                 setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
             }
         }
+    }
+
+    /** Very clear command phrases accepted even without wake word. */
+    private fun isClearCommand(text: String): Boolean {
+        val t = text.lowercase(Locale.ROOT)
+        val device = listOf("flashlight", "टॉर्च", "टार्च", "फ्लैशलाइट", "लाइट", "बत्ती")
+            .any { t.contains(it) } &&
+            listOf("on", "off", "ऑन", "ऑफ", "चालू", "बंद", "बन्द", "जला", "बुझा")
+                .any { t.contains(it) }
+        val openApp = listOf("खोलो", "open", "खोल").any { t.contains(it) } &&
+            listOf("whatsapp", "व्हाट्सएप", "youtube", "यूट्यूब", "facebook", "फेसबुक",
+                "instagram", "इंस्टाग्राम", "camera", "कैमरा", "gallery", "गैलरी")
+                .any { t.contains(it) }
+        val call = listOf("कॉल", "काल", "call").any { t.contains(it) } &&
+            t.split(" ").size >= 3
+        val nav = t == "back करो" || t == "बैक करो" || t == "home जाओ" || t == "होम जाओ"
+        val news = listOf("खबर सुनाओ", "खबर बताओ", "news सुनाओ", "न्यूज़ सुनाओ")
+            .any { t.contains(it) }
+        return device || openApp || call || nav || news
     }
 
     override fun onPartialResult(hypothesis: String?) {
