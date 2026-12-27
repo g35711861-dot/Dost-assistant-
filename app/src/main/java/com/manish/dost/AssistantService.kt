@@ -44,7 +44,8 @@ import java.util.Locale
 import kotlin.math.sqrt
 
 /**
- * JARVIS v5.0 — ONE continuous mic stream, never toggles.
+ * JARVIS v5.3 — dual Hindi+English recognizers, ONE continuous
+ * mic stream, never toggles, clear blue/green/orange/grey states.
  *
  * Manish (27 Dec 2026): "अगर मैं नहीं बोलता हूँ तो शांत रहने दो, मैं बोलता
  * हूँ तो उसे सुनने दो" + code word only: "Hey Jarvis" (hey दोस्त also
