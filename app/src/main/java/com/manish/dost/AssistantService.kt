@@ -51,9 +51,10 @@ class AssistantService : Service(), RecognitionListener {
     private var awaitingAfterSpeech = false // wake-only: next sentence = command
     private var lastCommandText = ""
     private var lastCommandAt = 0L
-    private val resumeRunnable = Runnable {
-        if (destroyed || processor.isSpeaking) return@Runnable
-        if (processor.isAnswering) { handler.postDelayed(resumeRunnable, 600); return@Runnable }
+    private val resumeRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (destroyed || processor.isSpeaking) return
+            if (processor.isAnswering) { handler.postDelayed(this, 600); return }
         try { speechService?.setPause(false) } catch (e: Exception) {}
         busyUntil = 0L
         val now = System.currentTimeMillis()
@@ -67,9 +68,10 @@ class AssistantService : Service(), RecognitionListener {
             // Silently back to wake listening. No spoken prompt for next task.
             setStatus("🎧 सुन रहा हूँ — “Hey दोस्त” बोलकर काम बोलिए")
         }
+        }
     }
     // Safety net only: if TTS callbacks somehow never fire, don't stay deaf.
-    private val speechWatchdog = Runnable {
+    private val speechWatchdog: Runnable = Runnable {
         if (!destroyed && ttsActive) onSpeechFinished()
     }
 
