@@ -23,6 +23,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -188,9 +189,6 @@ class MainActivity : Activity() {
         }
         layout.addView(chips)
 
-        layout.addView(label(
-"उदाहरण: “Hey दोस्त, YouTube पे गाना play करो”\n" +
-            "“Hey दोस्त, सतीश वर्मा को call करो” • “Hey दोस्त, back करो”", 15f, Color.parseColor("#A5F3FC")))
 
         layout.addView(hudButton("1. Mic, Contacts, Call permission दो") { requestPermissions() })
         layout.addView(hudButton("2. Phone lock के लिए Device Admin चालू करो") { enableDeviceAdmin() })
@@ -199,9 +197,29 @@ class MainActivity : Activity() {
             try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             catch (e: Exception) { toast("Settings > Accessibility में दोस्त Assistant चालू करो") }
         })
+        // Local profile: whoever uses this phone sets their own name.
+        val namePrefs = getSharedPreferences("dost_profile", MODE_PRIVATE)
+        val nameField = EditText(this).apply {
+            hint = "आपका नाम लिखो (जैसे मनीष)"
+            setText(namePrefs.getString("user_name", "") ?: "")
+            setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#67E8F9"))
+            background = panelBg(); setPadding(28, 26, 28, 26); textSize = 17f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 10, 0, 0) }
+        }
+        layout.addView(nameField)
+        layout.addView(hudButton("5. नाम save करो (दोस्त इसी नाम से बुलाएगी)") {
+            val n = nameField.text.toString().trim()
+            if (n.isBlank()) toast("पहले नाम लिखो")
+            else {
+                namePrefs.edit().putString("user_name", n).apply()
+                toast("हो गया! अब दोस्त आपको $n बोलेगी")
+            }
+        })
         layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("दोस्त Assistant v3.0 • Jarvis HUD • offline Hindi voice", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("दोस्त Assistant v3.3 • Jarvis HUD • offline Hindi voice", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
     }

@@ -173,7 +173,20 @@ class CommandProcessor(private val context: Context) {
         if (result == TextToSpeech.ERROR) utteranceFinished(id)
     }
 
-    fun speak(text: String) {
+    // Local profile (v3.3): name saved on this phone only, no server/login.
+    // Whoever uses the app sets their name; दोस्त addresses them by it.
+    private val profilePrefs by lazy {
+        context.getSharedPreferences("dost_profile", Context.MODE_PRIVATE) }
+    fun savedName(): String? =
+        profilePrefs.getString("user_name", null)?.takeIf { it.isNotBlank() }
+    fun saveName(name: String) {
+        profilePrefs.edit().putString("user_name", name.trim()).apply()
+    }
+
+    fun speak(rawText: String) {
+        // Default address is बाबू (Manish's choice); a saved profile name
+        // replaces it everywhere.
+        val text = savedName()?.let { rawText.replace("बाबू", it) } ?: rawText
         val now = System.currentTimeMillis()
         synchronized(recentlySpoken) {
             recentlySpoken.add(now to text)
@@ -282,7 +295,22 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "तुम कौन", "तुम्हारा नाम", "your name") -> {
                 speak("मैं आपकी दोस्त हूँ बाबू, आपकी अपनी personal assistant"); true
             }
-            containsAny(cmd, "मेरा नाम") -> { speak("आपका नाम मनीष कुमार वर्मा है"); true }
+            containsAny(cmd, "मेरा नाम", "मुझे", "नाम बदल", "नाम रख") &&
+                containsAny(cmd, "है", "बोलो", "बुलाओ", "रखो", "बदलो", "कर दो") -> {
+                val newName = extractName(cmd, listOf("मेरा नाम", "मुझे", "नाम बदलकर",
+                    "नाम बदलो", "नाम रखो", "है", "बोलो", "बुलाओ", "रखो", "बदलो",
+                    "कर दो", "करो", "अब से", "से"))
+                if (newName.isBlank() || newName.length > 30) {
+                    speak("बाबू, नाम फिर से बोलो")
+                } else {
+                    saveName(newName)
+                    speak("ठीक है $newName, अब मैं आपको $newName ही बोलूँगी!")
+                }
+                true
+            }
+            containsAny(cmd, "मेरा नाम") -> {
+                speak("आपका नाम ${savedName() ?: "बाबू"} है"); true
+            }
             containsAny(cmd, "joke", "चुटकुला", "हँसाओ", "हंसाओ") -> { joke(); true }
             containsAny(cmd, "battery", "बैटरी", "चार्ज कितना", "charge kitna", "battery kitni") -> { battery(); true }
             containsAny(cmd, "तारीख", "date", "आज कौन सा दिन", "कौन सा दिन", "tarikh", "aaj ka din") -> {
