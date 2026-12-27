@@ -1467,7 +1467,7 @@ class CommandProcessor(private val context: Context) {
     private fun parseClockTime(cmd: String): Pair<Int, Int>? {
         var hour: Int? = null
         var minute = 0
-        Regex("(\d{1,2})\s*[:.]\s*(\d{2})").find(cmd)?.let {
+        Regex("(\\d{1,2})\\s*[:.]\\s*(\\d{2})").find(cmd)?.let {
             hour = it.groupValues[1].toInt(); minute = it.groupValues[2].toInt()
         }
         if (hour == null) {
