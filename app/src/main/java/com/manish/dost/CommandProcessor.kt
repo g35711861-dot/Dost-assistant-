@@ -24,6 +24,10 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import android.telephony.SmsManager
 import java.util.Locale
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
+import org.json.JSONArray
 
 /** Fixed Hindi/English voice commands. No AI API key is needed. */
 class CommandProcessor(private val context: Context) {
@@ -45,6 +49,9 @@ class CommandProcessor(private val context: Context) {
         private set
     /** True when दोस्त asked a question and Manish's next sentence is the answer. */
     @Volatile var awaitingReply = false
+    /** True while an online Q&A lookup is running (one task at a time). */
+    @Volatile var isAnswering = false
+        private set
     private var utteranceCounter = 0
     private val activeUtterances = mutableSetOf<String>()
     private val recentlySpoken = mutableListOf<Pair<Long, String>>()
@@ -272,7 +279,7 @@ class CommandProcessor(private val context: Context) {
             }
             containsAny(cmd, "notification", "नोटिफिकेशन") -> {
                 val latest = DostNotificationListener.latest
-                if (latest.isNullOrBlank()) speak("कोई notification नहीं है, या notification access चालू नहीं है। Settings में जाकर दोस्त को notification access दो")
+                if (latest.isNullOrBlank()) speak("कोई notification नहीं है दोस्त")
                 else speak("आखिरी notification: $latest")
                 true
             }
@@ -299,7 +306,7 @@ class CommandProcessor(private val context: Context) {
                         "आज की बड़ी खबरें खोल रहा हूँ")
                 }; true
             }
-            containsAny(cmd, "map", "मैप", "रास्ता", "directions", "कैसे जाऊँ", "कैसे जाऊं", "कहाँ है", "कहां है") -> {
+            containsAny(cmd, "map", "मैप", "रास्ता", "directions", "कैसे जाऊँ", "कैसे जाऊं") -> {
                 val place = extractName(cmd, listOf("map पर", "map", "मैप पर", "मैप", "रास्ता बताओ", "रास्ता",
                     "directions", "कैसे जाऊँ", "कैसे जाऊं", "कहाँ है", "कहां है", "खोलो", "दिखाओ"))
                 if (place.isBlank()) speak("कहाँ का रास्ता बताऊँ, जगह का नाम बोलो")
@@ -337,8 +344,115 @@ class CommandProcessor(private val context: Context) {
                 val q = extractName(cmd, listOf("search करो", "search", "google पर", "google", "ढूंढो", "ढूँढो"))
                 searchWeb(q, youtube = false); true
             }
-            else -> false
+            else -> { answerQuestion(cmd); true }
         }
+    }
+
+    // ---------------- Internet Q&A (v3.3) ----------------
+    // Any utterance that is not a device command is treated as a question.
+    // Offline GK first (instant), then Hindi Wikipedia, then DuckDuckGo /
+    // English Wikipedia. Answer is 1-2 short sentences. Errors are ONE
+    // short sentence, never an examples lecture (Manish, 27 Dec 2026).
+
+    private fun answerQuestion(cmd: String) {
+        val q = cmd.trim()
+        if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
+        offlineAnswer(q)?.let { speak(it); return }
+        isAnswering = true
+        speak("एक मिनट दोस्त, देख रहा हूँ")
+        Thread {
+            val answer = try {
+                wikiAnswer("hi", cleanQuestion(q))
+                    ?: duckAnswer(q)
+                    ?: wikiAnswer("en", cleanQuestion(q))
+            } catch (e: Exception) { null }
+            isAnswering = false
+            speak(answer ?: "इसका जवाब नहीं मिला दोस्त")
+        }.start()
+    }
+
+    private fun offlineAnswer(q: String): String? = when {
+        containsAny(q, "प्रधानमंत्री", "प्रधान मंत्री", "prime minister") && containsAny(q, "भारत", "india", "देश") ->
+            "भारत के प्रधानमंत्री नरेंद्र मोदी हैं"
+        containsAny(q, "राष्ट्रपति", "president") && containsAny(q, "भारत", "india", "देश") ->
+            "भारत की राष्ट्रपति द्रौपदी मुर्मू हैं"
+        containsAny(q, "मुख्यमंत्री", "chief minister") && containsAny(q, "झारखंड", "jharkhand") ->
+            "झारखंड के मुख्यमंत्री हेमंत सोरेन हैं"
+        containsAny(q, "राजधानी", "capital") && containsAny(q, "झारखंड", "jharkhand") ->
+            "झारखंड की राजधानी रांची है"
+        containsAny(q, "राजधानी", "capital") && containsAny(q, "भारत", "india", "देश") ->
+            "भारत की राजधानी नई दिल्ली है"
+        containsAny(q, "राष्ट्रीय गान", "national anthem") ->
+            "भारत का राष्ट्रीय गान जन गण मन है"
+        containsAny(q, "राष्ट्रीय पशु", "national animal") ->
+            "भारत का राष्ट्रीय पशु बंगाल टाइगर है"
+        containsAny(q, "राष्ट्रीय पक्षी", "national bird") ->
+            "भारत का राष्ट्रीय पक्षी मोर है"
+        containsAny(q, "मुद्रा", "currency") && containsAny(q, "भारत", "india") ->
+            "भारत की मुद्रा रुपया है"
+        else -> null
+    }
+
+    /** Strip question words so Wikipedia search gets the topic. */
+    private fun cleanQuestion(q: String): String {
+        var t = " $q "
+        val drop = listOf("कौन है", "कौन हैं", "कौन था", "क्या है", "क्या हैं", "कब हुआ",
+            "कब है", "कहाँ है", "कहां है", "कैसे है", "कितना है", "कितने हैं",
+            "बताओ", "बताइए", "बता", "मुझे", "दोस्त", "please", "who is", "what is",
+            "when is", "where is", "tell me", "के बारे में")
+        for (w in drop) t = t.replace(" $w ", " ")
+        return t.replace(Regex("\\s+"), " ").trim().ifBlank { q }
+    }
+
+    private fun httpGet(url: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 6000; conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", "DostAssistant/3.3 (Android)")
+            if (conn.responseCode != 200) null
+            else conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        } catch (e: Exception) { null } finally { conn?.disconnect() }
+    }
+
+    private fun wikiAnswer(lang: String, topic: String): String? {
+        if (topic.isBlank()) return null
+        val search = httpGet("https://$lang.wikipedia.org/w/api.php?action=opensearch" +
+            "&search=" + Uri.encode(topic) + "&limit=1&format=json") ?: return null
+        val titles = JSONArray(search).optJSONArray(1) ?: return null
+        if (titles.length() == 0) return null
+        val title = titles.optString(0)
+        if (title.isBlank()) return null
+        val page = httpGet("https://$lang.wikipedia.org/w/api.php?action=query" +
+            "&prop=extracts&exintro=1&explaintext=1&exsentences=2&redirects=1&format=json" +
+            "&titles=" + Uri.encode(title)) ?: return null
+        val pages = JSONObject(page).optJSONObject("query")?.optJSONObject("pages") ?: return null
+        val keys = pages.keys()
+        while (keys.hasNext()) {
+            val extract = pages.optJSONObject(keys.next())?.optString("extract") ?: continue
+            shortAnswer(extract)?.let { return it }
+        }
+        return null
+    }
+
+    private fun duckAnswer(q: String): String? {
+        val json = httpGet("https://api.duckduckgo.com/?q=" + Uri.encode(q) +
+            "&format=json&no_html=1&skip_disambig=1") ?: return null
+        val obj = JSONObject(json)
+        val text = obj.optString("AbstractText").ifBlank { obj.optString("Answer") }
+        return shortAnswer(text)
+    }
+
+    /** First 1-2 sentences, cleaned for speech, max ~240 chars. */
+    private fun shortAnswer(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        var t = raw.replace(Regex("\\([^)]*\\)"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (t.length < 15) return null
+        val sentences = t.split(Regex("(?<=[।.!?])\\s+")).filter { it.isNotBlank() }
+        t = sentences.take(2).joinToString(" ")
+        if (t.length > 240) t = t.substring(0, 240).substringBeforeLast(" ") + "…"
+        return t
     }
 
     private fun containsAny(text: String, vararg words: String) = words.any { text.contains(it) }
@@ -352,8 +466,7 @@ class CommandProcessor(private val context: Context) {
     private fun navigate(action: String) {
         val svc = DostAccessibilityService.instance
         if (svc == null) {
-            speak("Back और home के लिए Accessibility permission चालू नहीं है, " +
-                "इसलिए ये काम नहीं हो पाया। Settings खोल रहा हूँ, वहाँ दोस्त Assistant को चालू कर दीजिए")
+            speak("Accessibility चालू नहीं है दोस्त, Settings खोल रहा हूँ, वहाँ चालू कर दो")
             try {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -368,7 +481,7 @@ class CommandProcessor(private val context: Context) {
         if (ok) speak(when (action) {
             "back" -> "Back कर दिया"; "home" -> "Home screen पर ले आया"
             else -> "Recent apps दिखा रहा हूँ" })
-        else speak("ये काम नहीं हो पाया, phone ने back/home action स्वीकार नहीं किया")
+        else speak("ये काम नहीं हो पाया दोस्त")
     }
 
     private fun setTorch(on: Boolean) {
@@ -415,7 +528,7 @@ class CommandProcessor(private val context: Context) {
     private fun callContact(name: String, heard: String) {
         if (name.isBlank()) {
             awaitingReply = true
-            speak("किसे call करूँ, नाम बोलिए। जैसे, सतीश वर्मा को call करो"); return
+            speak("किसे call करूँ दोस्त, नाम बोलो"); return
         }
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED ||
             context.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
@@ -424,14 +537,12 @@ class CommandProcessor(private val context: Context) {
         val matches = findContacts(name)
         when {
             matches.isEmpty() ->
-                speak("मनीष, मैंने सुना, $heard । लेकिन contacts में $name नाम नहीं मिला, इसलिए call नहीं कर पाया। " +
-                    "नाम contacts में जैसा save है, वैसा बोलकर फिर कोशिश कीजिए")
+                speak("दोस्त, contacts में $name नाम नहीं मिला")
             matches.size > 1 && matches[0].third - matches[1].third < 15 -> {
                 // Question flow: wait for Manish's answer AFTER speech+cooldown,
                 // never treat दोस्त's own question as the answer (v3.2).
                 awaitingReply = true
-                speak("contacts में ${matches[0].first} और ${matches[1].first} दोनों मिले। " +
-                    "किसे call करूँ, पूरा नाम बोलिए")
+                speak("${matches[0].first} और ${matches[1].first}, किसे call करूँ?")
             }
             else -> {
                 val (foundName, number, _) = matches[0]
@@ -657,7 +768,7 @@ class CommandProcessor(private val context: Context) {
 
     private fun setAlarm(cmd: String) {
         val nums = parseNumbers(cmd)
-        if (nums.isEmpty()) { speak("कितने बजे का alarm लगाऊँ, समय बोलो, जैसे सुबह पाँच बजे"); return }
+        if (nums.isEmpty()) { speak("कितने बजे का alarm लगाऊँ दोस्त?"); return }
         var hour = nums[0]; val minute = if (nums.size > 1) nums[1] else 0
         if (containsAny(cmd, "शाम", "रात", "दोपहर", "pm") && hour < 12) hour += 12
         if (containsAny(cmd, "सुबह", "am") && hour == 12) hour = 0
@@ -742,7 +853,7 @@ class CommandProcessor(private val context: Context) {
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: Exception) { speak("Internet या browser नहीं मिला, online काम नहीं हो पाया") }
+        } catch (e: Exception) { speak("ये खुल नहीं पाया दोस्त") }
     }
 
     private fun searchWeb(query: String, youtube: Boolean) {
@@ -774,7 +885,7 @@ class CommandProcessor(private val context: Context) {
         val cleaned = extractName(cmd, listOf("sms भेजो", "sms", "message भेजो", "मैसेज भेजो", "संदेश भेजो"))
         val parts = cleaned.split(" को ", limit = 2)
         if (parts.size < 2 || parts[1].isBlank()) {
-            speak("ऐसे बोलो: मम्मी को SMS भेजो, मैं घर आ रहा हूँ"); return
+            speak("समझ नहीं आया दोस्त, फिर से बोलो"); return
         }
         val name = parts[0].trim(); val message = parts[1].trim()
         val number = findContactNumber(name)

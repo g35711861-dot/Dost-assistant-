@@ -53,6 +53,7 @@ class AssistantService : Service(), RecognitionListener {
     private var lastCommandAt = 0L
     private val resumeRunnable = Runnable {
         if (destroyed || processor.isSpeaking) return@Runnable
+        if (processor.isAnswering) { handler.postDelayed(resumeRunnable, 600); return@Runnable }
         try { speechService?.setPause(false) } catch (e: Exception) {}
         busyUntil = 0L
         val now = System.currentTimeMillis()
@@ -204,16 +205,15 @@ class AssistantService : Service(), RecognitionListener {
         val handled = try {
             processor.handle(command)
         } catch (e: Exception) {
-            processor.speak("ये काम नहीं हो पाया, क्योंकि ${e.message ?: "कोई दिक्कत आ गई"}")
+            processor.speak("ये काम नहीं हो पाया दोस्त")
             true
         }
         if (!handled) {
             // Always speak WHY it could not be done.
-            processor.speak("मैंने सुना, $heardFull । ये काम समझ नहीं आया, इसलिए नहीं कर पाया। " +
-                "ऐसे बोलिए: Hey दोस्त, सतीश वर्मा को call करो। या, Hey दोस्त, YouTube पे गाना play करो")
+            processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
             setStatus("❓ समझ नहीं आया — सुना था: “$heardFull”")
         }
-        if (!processor.isSpeaking) {
+        if (!processor.isSpeaking && !processor.isAnswering) {
             // Path that spoke nothing: don't stay busy/paused forever.
             busyUntil = 0L
             handler.post(resumeRunnable)
