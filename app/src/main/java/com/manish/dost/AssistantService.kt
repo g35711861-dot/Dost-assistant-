@@ -1,6 +1,7 @@
 package com.manish.dost
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -76,6 +77,8 @@ class AssistantService : Service() {
     // Continuous audio thread state
     @Volatile private var audioThread: Thread? = null
     @Volatile private var lastAudioAt = 0L
+    @Volatile private var lastEnergyAt = 0L
+    @Volatile private var audioSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
     @Volatile private var speakingNow = false // VAD: Manish's voice present
 
     private val watchdog: Runnable = object : Runnable {
@@ -130,6 +133,8 @@ class AssistantService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        migrateAlwaysOn(this)
+        scheduleKeeper(this)
         processor = CommandProcessor(this)
         processor.onSpeechStart = { onSpeechStart() }
         processor.onSpeechFinished = { handler.post { onSpeechFinished() } }
@@ -168,7 +173,7 @@ class AssistantService : Service() {
         StorageService.unpack(this, "model-hi", "model",
             { unpacked: Model ->
                 modelLoading = false; model = unpacked
-                if (!destroyed) startAudioStream(greet = true)
+                if (!destroyed) startAudioStream(greet = false)
             },
             { exception: IOException ->
                 modelLoading = false
@@ -185,7 +190,7 @@ class AssistantService : Service() {
                                 copyAssetDir("model-hi", dest)
                             }
                             val m = Model(dest.absolutePath)
-                            handler.post { model = m; if (!destroyed) startAudioStream(greet = true) }
+                            handler.post { model = m; if (!destroyed) startAudioStream(greet = false) }
                         } catch (e: Exception) {
                             handler.post {
                                 setStatus("⚠️ Voice model तैयार नहीं हो पाया: ${e.message}")
@@ -218,12 +223,15 @@ class AssistantService : Service() {
             unlockReceiver = receiver
             registerReceiver(receiver, IntentFilter().apply {
                 addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_SCREEN_ON)
+                // v5.1: screen OFF must NOT stop wake listening.
+                addAction(Intent.ACTION_SCREEN_OFF)
             })
         } catch (e: Exception) {}
     }
 
     private fun ensureListening() {
         if (destroyed) return
+        try { if (wakeLock?.isHeld != true) wakeLock?.acquire() } catch (e: Exception) {}
         overlay?.show()
         when {
             model == null -> loadModel()
@@ -232,6 +240,8 @@ class AssistantService : Service() {
     }
 
     private fun watchdogTick() {
+        try { if (wakeLock?.isHeld != true) wakeLock?.acquire() } catch (e: Exception) {}
+        scheduleKeeper(this)
         overlay?.show()
         val now = System.currentTimeMillis()
         when {
@@ -243,12 +253,29 @@ class AssistantService : Service() {
                 audioThread?.interrupt(); audioThread = null
                 startAudioStream(greet = false)
             }
+            // Screen-off mic muted by OEM: frames arrive but all zero.
+            // Switch audio source once and restart the ONE stream.
+            lastEnergyAt > 0 && now - lastEnergyAt > 180000 && !ttsActive -> {
+                audioSource = if (audioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    MediaRecorder.AudioSource.MIC else MediaRecorder.AudioSource.VOICE_RECOGNITION
+                lastEnergyAt = now
+                audioThread?.interrupt(); audioThread = null
+                startAudioStream(greet = false)
+            }
         }
         setStatus(lastStatus)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        // v5.1: listening is always ON. Even a stop request only
+        // quiets conversation; "Hey Jarvis" wakes it again. The
+        // service itself is never stopped by a tap.
+        if (intent?.action == ACTION_STOP) {
+            conversationMode = false
+            setStatus("😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
+            overlay?.state = DostOverlay.State.CALM
+            return START_STICKY
+        }
         if (intent?.action == ACTION_PAUSE) {
             conversationMode = false
             setStatus("😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
@@ -269,6 +296,8 @@ class AssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swipe-away must not kill wake listening.
+        scheduleRestart(this, 3000)
         try { startForegroundService(Intent(this, AssistantService::class.java)) }
         catch (e: Exception) {}
         super.onTaskRemoved(rootIntent)
@@ -286,7 +315,8 @@ class AssistantService : Service() {
         overlay?.state = DostOverlay.State.OFF
         overlay?.hide(); overlay = null
         processor.shutdown()
-        setStatus("⏹ JARVIS बंद है — app खोलते ही खुद चालू हो जाएगा", notify = false)
+        if (isListeningEnabled(this)) scheduleRestart(this, 10000)
+        setStatus("🔄 JARVIS खुद फिर चालू हो रहा है — Hey Jarvis के लिए तैयार", notify = false)
         super.onDestroy()
     }
 
@@ -308,7 +338,7 @@ class AssistantService : Service() {
                 recognizer = Recognizer(m, 16000.0f)
                 val minBuf = AudioRecord.getMinBufferSize(16000,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                record = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                record = AudioRecord(audioSource,
                     16000, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf * 2, 6400))
                 if (record.state != AudioRecord.STATE_INITIALIZED) {
@@ -317,13 +347,13 @@ class AssistantService : Service() {
                 }
                 record.startRecording()
                 lastAudioAt = System.currentTimeMillis()
+                lastEnergyAt = lastAudioAt
                 handler.post {
                     overlay?.state = if (conversationMode) DostOverlay.State.LISTENING
                         else DostOverlay.State.CALM
                     setStatus(if (conversationMode) "🎧 JARVIS सुन रहा है — काम बोलो"
                         else "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा")
-                    if (greet) processor.speak(
-                        "मैं JARVIS हूँ दोस्त। Hey Jarvis बोलकर काम बोल देना, चुप रहोगे तो मैं भी शांत रहूँगा")
+                    // Quiet until wake word: no greeting speech.
                 }
                 val buffer = ByteArray(3200) // 100 ms of 16 kHz PCM16
                 val utterance = ByteArrayOutputStream()
@@ -334,6 +364,7 @@ class AssistantService : Service() {
                     if (read <= 0) { Thread.sleep(20); continue }
                     lastAudioAt = System.currentTimeMillis()
                     val rms = rmsOf(buffer, read)
+                    if (rms > 3.0) lastEnergyAt = System.currentTimeMillis()
                     // Adaptive noise floor: quiet room -> low threshold.
                     if (rms < noiseFloor) noiseFloor = noiseFloor * 0.95 + rms * 0.05
                     val voice = rms > maxOf(noiseFloor * 2.2, 450.0)
@@ -685,8 +716,8 @@ class AssistantService : Service() {
         val pause = PendingIntent.getService(this, 2,
             Intent(this, AssistantService::class.java).setAction(ACTION_PAUSE),
             PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 1,
-            Intent(this, AssistantService::class.java).setAction(ACTION_STOP),
+        val wake = PendingIntent.getService(this, 3,
+            Intent(this, AssistantService::class.java).setAction(ACTION_WAKE),
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channelId)
             .setContentTitle("JARVIS").setContentText(text)
@@ -694,7 +725,7 @@ class AssistantService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "शांत करो", pause)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "बंद करो", stop)
+            .addAction(android.R.drawable.ic_btn_speak_now, "जागो", wake)
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
@@ -709,6 +740,69 @@ class AssistantService : Service() {
         @Volatile var lastStatus: String =
             "😌 JARVIS शांत है — “Hey Jarvis” बोलो, तभी सुनूँगा"
         private const val NOTIFICATION_ID = 1001
+
+        // ---- v5.1 always-on listening ----
+        private fun alwaysOnPrefs(context: Context) =
+            context.getSharedPreferences("jarvis_always_on", Context.MODE_PRIVATE)
+
+        /** Default ON; v5.1 update forces ON once even if the circle
+         *  had been toggled off before. */
+        fun migrateAlwaysOn(context: Context) {
+            try {
+                val p = alwaysOnPrefs(context)
+                if (!p.getBoolean("migrated_v51", false)) {
+                    p.edit().putBoolean("listening_enabled", true)
+                        .putBoolean("migrated_v51", true).apply()
+                }
+            } catch (e: Exception) {}
+        }
+
+        fun isListeningEnabled(context: Context): Boolean {
+            migrateAlwaysOn(context)
+            return alwaysOnPrefs(context).getBoolean("listening_enabled", true)
+        }
+
+        /** Start listening by itself; alarm fallback if the system
+         *  blocks a background foreground-service start. */
+        fun ensureAlwaysOn(context: Context): Boolean {
+            migrateAlwaysOn(context)
+            if (!isListeningEnabled(context)) return false
+            scheduleKeeper(context)
+            return try {
+                val svc = Intent(context, AssistantService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(svc)
+                else context.startService(svc)
+                true
+            } catch (e: Exception) {
+                scheduleRestart(context, 5000)
+                false
+            }
+        }
+
+        fun scheduleRestart(context: Context, delayMs: Long) =
+            scheduleAlarm(context, 7101, delayMs)
+
+        /** Periodic keeper: every 15 min check listening is alive. */
+        fun scheduleKeeper(context: Context) =
+            scheduleAlarm(context, 7102, 15 * 60 * 1000L)
+
+        private fun scheduleAlarm(context: Context, requestCode: Int, delayMs: Long) {
+            try {
+                val pi = PendingIntent.getBroadcast(context, requestCode,
+                    Intent(context, RestartReceiver::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val am = context.getSystemService(AlarmManager::class.java)
+                val at = System.currentTimeMillis() + delayMs
+                val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+                try {
+                    if (exact) am.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP, at, pi)
+                    else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                } catch (e: Exception) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                }
+            } catch (e: Exception) {}
+        }
         private const val COOLDOWN_MS = 1100L
         private const val ECHO_GRACE_MS = 700L
     }

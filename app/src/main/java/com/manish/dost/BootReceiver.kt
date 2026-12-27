@@ -3,12 +3,12 @@ package com.manish.dost
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 
-/** v3.9: wake listening auto-starts — Manish must never have to open the
- *  app and tap the centre circle. Starts on phone boot and after the app
- *  is updated. (vivo battery/background restrictions can still delay it;
- *  default-assistant + battery unrestricted is the strongest setting.) */
+/** v5.1: listening is ALWAYS ON by itself. Manish must never open the
+ *  app or tap the circle to start it — screen off/locked included.
+ *  Starts on boot, after app update, and on unlock. If Android/vivo
+ *  blocks the foreground-service start from background, an alarm
+ *  restart is scheduled as fallback (see AssistantService). */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -16,10 +16,6 @@ class BootReceiver : BroadcastReceiver() {
             action != Intent.ACTION_MY_PACKAGE_REPLACED &&
             action != "android.intent.action.QUICKBOOT_POWERON" &&
             action != Intent.ACTION_USER_PRESENT) return
-        try {
-            val svc = Intent(context, AssistantService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(svc)
-            else context.startService(svc)
-        } catch (e: Exception) {}
+        AssistantService.ensureAlwaysOn(context)
     }
 }

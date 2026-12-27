@@ -96,19 +96,23 @@ class HudView(context: Context) : View(context) {
         paint.textSize = r * 0.16f
         canvas.drawText("JARVIS", cx, cy + r * 0.02f, paint)
         paint.textSize = r * 0.11f; paint.color = cyan
-        canvas.drawText(if (active) "सुन रहा हूँ" else "बंद है", cx, cy + r * 0.24f, paint)
+        canvas.drawText(if (active) "सुन रहा हूँ" else "चालू हो रहा है", cx, cy + r * 0.24f, paint)
     }
 }
 
 class MainActivity : Activity() {
     private lateinit var statusView: TextView
+    private lateinit var alwaysOnView: TextView
     private lateinit var hud: HudView
     private var running = false
     private var processor: CommandProcessor? = null
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
-            i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let { statusView.text = it }
+            i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let {
+                statusView.text = it; running = AssistantService.isRunning
+                hud.active = true; refreshAlwaysOnPanel()
+            }
         }
     }
 
@@ -143,12 +147,17 @@ class MainActivity : Activity() {
         layout.addView(label("◈ JARVIS ◈", 30f, cyan).apply {
             typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f
         })
-        layout.addView(label("JARVIS शांत रहता है — Hey Jarvis बोलो, तभी सुनेगा। चुप रहोगे तो शांत रहेगा", 15f,
+        layout.addView(label("JARVIS हमेशा चालू रहता है — screen बंद पर भी Hey Jarvis बोलो, सुन लेगा। गोल button दबाना ज़रूरी नहीं", 15f,
             Color.parseColor("#A5F3FC")))
 
         hud = HudView(this).apply {
             layoutParams = LinearLayout.LayoutParams(680, 680)
-            setOnClickListener { if (running) stopAssistant() else startAssistant() }
+            // v5.1: circle tap NEVER stops listening; it only makes
+            // sure JARVIS is on. Listening stays on by itself.
+            setOnClickListener {
+                startAssistant()
+                toast("JARVIS हमेशा चालू है — screen बंद करके भी Hey Jarvis बोलो")
+            }
         }
         layout.addView(hud)
 
@@ -159,6 +168,14 @@ class MainActivity : Activity() {
             ).apply { setMargins(0, 8, 0, 18) }
         }
         layout.addView(statusView)
+
+        alwaysOnView = label("", 15f, Color.parseColor("#A5F3FC")).apply {
+            background = panelBg()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 18) }
+        }
+        layout.addView(alwaysOnView)
 
         // Command chips — tap runs the command directly.
         val chips = GridLayout(this).apply { columnCount = 3 }
@@ -423,21 +440,24 @@ class MainActivity : Activity() {
                 toast("वहाँ Get API key दबाकर चाबी बनाओ, copy करके ऊपर paste करो")
             } catch (e: Exception) { toast("Browser में aistudio.google.com/apikey खोलो") }
         })
-        layout.addView(hudButton("▶ दोस्त चालू करो (हमेशा सुनेगा)") { startAssistant() })
-        layout.addView(hudButton("⏹ दोस्त बंद करो") { stopAssistant() })
-        layout.addView(label("JARVIS v5.0 • Hey Jarvis बोलो, काम बोलो • mic शांत रहेगा", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(hudButton("10. vivo Autostart / Background चालू करो (screen बंद के लिए ज़रूरी)") {
+            openVivoAutostart()
+        })
+        layout.addView(hudButton("▶ JARVIS चालू करो (हमेशा सुनेगा)") { startAssistant() })
+        layout.addView(hudButton("⏸ शांत करो (Hey Jarvis बोलने पर फिर जागेगा)") { pauseAssistant() })
+        layout.addView(label("JARVIS v5.1 • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
-        // v3.9: auto-start on app open — no circle tap needed, ever.
-        // Circle is now only an optional stop/start.
+        // v5.1: listening ALWAYS ON by itself — first open after
+        // install/update auto-starts it; no circle tap, ever.
+        AssistantService.migrateAlwaysOn(this)
         running = AssistantService.isRunning
-        hud.active = running
-        if (!running) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED) startAssistant()
-            else requestPermissions()
-        }
+        hud.active = true
+        refreshAlwaysOnPanel()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED) startAssistant()
+        else requestPermissions()
     }
 
     override fun onRequestPermissionsResult(
@@ -457,7 +477,8 @@ class MainActivity : Activity() {
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(statusReceiver, filter)
         statusView.text = AssistantService.lastStatus
         running = AssistantService.isRunning
-        hud.active = running
+        hud.active = true
+        refreshAlwaysOnPanel()
         // v4.2: every app open/resume re-asserts listening (starting an
         // already-running service is harmless; a stale isRunning flag
         // must never leave दोस्त deaf until a circle tap).
@@ -525,17 +546,64 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             toast("पहले mic permission दो"); requestPermissions(); return
         }
-        val intent = Intent(this, AssistantService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        AssistantService.ensureAlwaysOn(this)
         running = true; hud.active = true
+        refreshAlwaysOnPanel()
         statusView.text = "⏳ JARVIS तैयार हो रहा है… फिर Hey Jarvis बोलकर काम बोलिए"
         toast("JARVIS चालू हो रहा है — Hey Jarvis बोलकर काम बोलिए")
     }
 
-    private fun stopAssistant() {
-        stopService(Intent(this, AssistantService::class.java))
-        running = false; hud.active = false
-        statusView.text = "⏹ दोस्त बंद है — app फिर खोलते ही खुद चालू हो जाएगी"
-        toast("दोस्त बंद हो गया")
+    /** Pause only quiets conversation; wake word still works and
+     *  listening itself never turns off. */
+    private fun pauseAssistant() {
+        try { startService(Intent(this, AssistantService::class.java)
+            .setAction(AssistantService.ACTION_PAUSE)) } catch (e: Exception) {}
+        hud.active = true
+        statusView.text = "😌 JARVIS शांत है — Hey Jarvis बोलो, तभी सुनेगा"
+        toast("शांत हो गया — Hey Jarvis बोलने पर जागेगा")
+    }
+
+    private fun refreshAlwaysOnPanel() {
+        if (!::alwaysOnView.isInitialized) return
+        val batteryFree = try {
+            getSystemService(PowerManager::class.java)
+                .isIgnoringBatteryOptimizations(packageName)
+        } catch (e: Exception) { false }
+        alwaysOnView.text =
+            "🟢 सुनना हमेशा चालू है — screen बंद/lock पर भी “Hey Jarvis” सुनना चाहिए\n" +
+            (if (batteryFree) "✅ Battery restriction हटी है"
+             else "⚠️ Battery restriction लगी है — नीचे button 3 दबाकर हटाओ") +
+            "\n⚙️ vivo Autostart: button 10 से JARVIS को background में चालू रहने दो" +
+            "\n🎯 Default Assistant: button 6 से JARVIS चुनो"
+    }
+
+    /** vivo/iQOO autostart (background startup) settings, with
+     *  fallbacks to app settings. One-time tap by Manish. */
+    private fun openVivoAutostart() {
+        val candidates = listOf(
+            ComponentName("com.vivo.permissionmanager",
+                "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+            ComponentName("com.iqoo.secure",
+                "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"),
+            ComponentName("com.vivo.permissionmanager",
+                "com.vivo.permissionmanager.activity.PurviewTabActivity"),
+            ComponentName("com.iqoo.secure",
+                "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")
+        )
+        for (cn in candidates) {
+            try {
+                startActivity(Intent().setComponent(cn)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                toast("यहाँ JARVIS को Autostart / background में allow करो")
+                return
+            } catch (e: Exception) {}
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName")))
+            toast("Settings में JARVIS > Battery > Unrestricted और Autostart चालू करो")
+        } catch (e: Exception) {
+            toast("Settings > Apps > JARVIS में Autostart और Battery Unrestricted चालू करो")
+        }
     }
 }
