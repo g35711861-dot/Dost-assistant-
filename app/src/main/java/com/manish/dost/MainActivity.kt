@@ -103,17 +103,42 @@ class HudView(context: Context) : View(context) {
 class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var alwaysOnView: TextView
+    private lateinit var micView: TextView
     private lateinit var hud: HudView
     private var running = false
     private var processor: CommandProcessor? = null
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
+            if (i?.action == AssistantService.ACTION_LEVEL) {
+                refreshMicPanel(
+                    i.getIntExtra(AssistantService.EXTRA_LEVEL, 0),
+                    i.getIntExtra(AssistantService.EXTRA_RMS, 0),
+                    i.getStringExtra(AssistantService.EXTRA_HEARD) ?: "",
+                    i.getStringExtra(AssistantService.EXTRA_WAKE_STATE) ?: "",
+                    i.getStringExtra(AssistantService.EXTRA_SOURCE) ?: "",
+                    i.getStringExtra(AssistantService.EXTRA_ERROR) ?: "",
+                    i.getBooleanExtra(AssistantService.EXTRA_MODEL, false))
+                return
+            }
             i?.getStringExtra(AssistantService.EXTRA_STATUS)?.let {
                 statusView.text = it; running = AssistantService.isRunning
                 hud.active = true; refreshAlwaysOnPanel()
             }
         }
+    }
+
+    private fun refreshMicPanel(level: Int, rms: Int, heard: String,
+                                wakeState: String, source: String,
+                                error: String, model: Boolean) {
+        if (!::micView.isInitialized) return
+        val bars = "█".repeat((level / 5).coerceIn(0, 20)) +
+            "░".repeat(20 - (level / 5).coerceIn(0, 20))
+        micView.text = "🎤 Mic level: $bars $level% (RMS $rms)\n" +
+            "👂 आखिरी सुना: ${heard.ifBlank { "अभी कुछ नहीं" }}\n" +
+            "💤 हालत: ${wakeState.ifBlank { "—" }} • Mic mode: ${source.ifBlank { "—" }}\n" +
+            (if (model) "✅ Voice model तैयार है" else "⏳ Voice model तैयार हो रहा है") +
+            (if (error.isNotBlank()) "\n⚠️ $error" else "")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -176,6 +201,22 @@ class MainActivity : Activity() {
             ).apply { setMargins(0, 0, 0, 18) }
         }
         layout.addView(alwaysOnView)
+
+        micView = label("🎤 Mic level: —\n👂 आखिरी सुना: अभी कुछ नहीं", 15f,
+            Color.parseColor("#A5F3FC")).apply {
+            background = panelBg(); gravity = Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 10) }
+        }
+        layout.addView(micView)
+        layout.addView(hudButton("🎤 आवाज़ test करो (दबाकर 5 second बोलो)") {
+            try {
+                startService(Intent(this, AssistantService::class.java)
+                    .setAction(AssistantService.ACTION_MIC_TEST))
+                statusView.text = "🎤 Test चल रहा है — 5 second कुछ बोलो, level ऊपर दिखेगा"
+            } catch (e: Exception) { startAssistant() }
+        })
 
         // Command chips — tap runs the command directly.
         val chips = GridLayout(this).apply { columnCount = 3 }
@@ -445,7 +486,7 @@ class MainActivity : Activity() {
         })
         layout.addView(hudButton("▶ JARVIS चालू करो (हमेशा सुनेगा)") { startAssistant() })
         layout.addView(hudButton("⏸ शांत करो (Hey Jarvis बोलने पर फिर जागेगा)") { pauseAssistant() })
-        layout.addView(label("JARVIS v5.1 • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
+        layout.addView(label("JARVIS v5.2 • आवाज़ सुनना सुधार • सुनना हमेशा चालू • screen बंद पर भी Hey Jarvis", 13f, Color.parseColor("#67E8F9")))
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(layout) })
 
@@ -473,6 +514,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         val filter = IntentFilter(AssistantService.ACTION_STATUS)
+            .apply { addAction(AssistantService.ACTION_LEVEL) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(statusReceiver, filter)
         statusView.text = AssistantService.lastStatus
