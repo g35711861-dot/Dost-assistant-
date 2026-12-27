@@ -88,7 +88,11 @@ class CommandProcessor(private val context: Context) {
                     // hib/hid/hif = male.
                     fun femaleScore(name: String): Int {
                         val n = name.lowercase(Locale.ROOT)
-                        return when {
+                
+        // Fuzzy intent (v3.3): 1-2 words misheard should still work, like
+        // Google Assistant. Keyword spotting + ignore garbage/filler words.
+        fuzzyIntent(cmd)?.let { return it }
+        return when {
                             n.contains("female") -> 3
                             Regex("hi[-_]in[-_]x[-_]hi[ace]([-_]|$)").containsMatchIn(n) -> 2
                             n.contains("male") || Regex("hi[-_]in[-_]x[-_]hi[bdf]([-_]|$)").containsMatchIn(n) -> -1
@@ -321,19 +325,11 @@ class CommandProcessor(private val context: Context) {
                     "$place का मौसम खोल रहा हूँ"); true
             }
             containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज", "khabar", "samachar") -> {
-                when {
-                    containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड") ->
-                        openUrl("https://www.youtube.com/@ApnaJharkhandNewsOfficial",
-                            "आपका अपना झारखंड न्यूज़ channel खोल रहा हूँ")
-                    containsAny(cmd, "गिरिडीह", "giridih") ->
-                        openUrl("https://www.google.com/search?q=" + Uri.encode("Giridih Jharkhand latest news Hindi"),
-                            "गिरिडीह की ताज़ा खबरें खोल रहा हूँ")
-                    containsAny(cmd, "झारखंड", "jharkhand") ->
-                        openUrl("https://www.google.com/search?q=" + Uri.encode("Jharkhand latest news Hindi"),
-                            "झारखंड की ताज़ा खबरें खोल रहा हूँ")
-                    else -> openUrl("https://news.google.com/topstories?hl=hi&gl=IN",
-                        "आज की बड़ी खबरें खोल रहा हूँ")
-                }; true
+                if (containsAny(cmd, "मेरा channel", "मेरा चैनल", "अपना झारखंड न्यूज़ channel", "अपना झारखंड न्यूज़ चैनल"))
+                    openUrl("https://www.youtube.com/@ApnaJharkhandNewsOfficial",
+                        "बाबू, आपका अपना झारखंड न्यूज़ channel खोल रही हूँ")
+                else speakNews(cmd)
+                true
             }
             containsAny(cmd, "map", "मैप", "रास्ता", "directions", "कैसे जाऊँ", "कैसे जाऊं") -> {
                 val place = extractName(cmd, listOf("map पर", "map", "मैप पर", "मैप", "रास्ता बताओ", "रास्ता",
@@ -375,6 +371,91 @@ class CommandProcessor(private val context: Context) {
             }
             else -> { answerQuestion(cmd); true }
         }
+    }
+
+    /** True if any token in cmd is within edit-distance 1 of a keyword. */
+    private fun fuzzyHas(cmd: String, vararg keywords: String): Boolean {
+        val tokens = cmd.split(" ").filter { it.length >= 3 }
+        return tokens.any { t -> keywords.any { k ->
+            t == k || t.contains(k) || (k.length >= 4 && levenshtein(t, k) <= 1) } }
+    }
+
+    /**
+     * Best-guess intent when exact phrases may have been misheard.
+     * e.g. "Satish Verma को <garbage> call करो" -> call Satish Verma.
+     * Returns true if handled, null to fall through to exact matching.
+     */
+    private fun fuzzyIntent(cmd: String): Boolean? {
+        val callWord = fuzzyHas(cmd, "call", "कॉल", "कोल", "डायल", "dial") ||
+            (fuzzyHas(cmd, "phone", "फोन", "फ़ोन") && fuzzyHas(cmd, "करो", "karo", "लगाओ", "lagao", "कर"))
+        if (callWord) {
+            val name = extractCallName(cmd)
+            if (name.isNotBlank() && name.split(" ").any { it.length >= 3 }) {
+                callContact(name, cmd); return true
+            }
+        }
+        if (fuzzyHas(cmd, "youtube", "यूट्यूब", "यूटूब", "यूटयुब")) {
+            val q = extractName(cmd, listOf("youtube पर", "youtube में", "youtube", "यूट्यूब पर",
+                "यूट्यूब", "यूटूब", "search करो", "search", "ढूंढो", "ढूँढो", "चलाओ", "देखो",
+                "खोलो", "play करो", "play", "प्ले करो", "प्ले", "गाना", "पे", "पर", "में", "करो"))
+            if (q.isBlank()) openUrl("https://www.youtube.com", "बाबू, YouTube खोल रही हूँ")
+            else searchWeb(q, youtube = true)
+            return true
+        }
+        if (fuzzyHas(cmd, "torch", "टॉर्च", "flashlight", "फ्लैशलाइट")) {
+            setTorch(!containsAny(cmd, "off", "band", "बंद", "बुझा")); return true
+        }
+        if (fuzzyHas(cmd, "back", "बैक") && fuzzyHas(cmd, "करो", "karo", "कर", "जाओ")) {
+            navigate("back"); return true
+        }
+        return null
+    }
+
+    // ---------------- News headlines (v3.3) ----------------
+    // Google News RSS (Hindi), scope from Manish's words: बिरनी / गिरिडीह /
+    // झारखंड / भारत / दुनिया, or any topic. Speaks top 3-4 headlines.
+    private fun speakNews(cmd: String) {
+        val (query, label) = when {
+            containsAny(cmd, "बिरनी", "birni") -> "बिरनी गिरिडीह" to "बिरनी-गिरिडीह"
+            containsAny(cmd, "गिरिडीह", "giridih") -> "गिरिडीह झारखंड" to "गिरिडीह"
+            containsAny(cmd, "झारखंड", "jharkhand") -> "झारखंड" to "झारखंड"
+            containsAny(cmd, "दुनिया", "विदेश", "world", "वर्ल्ड", "अंतरराष्ट्रीय") ->
+                "दुनिया अंतरराष्ट्रीय" to "दुनिया"
+            containsAny(cmd, "भारत", "इंडिया", "india", "देश") -> "भारत" to "भारत"
+            else -> {
+                val topic = extractName(cmd, listOf("खबर", "समाचार", "news", "न्यूज़", "न्यूज",
+                    "khabar", "samachar", "क्या है", "क्या चल रहा है", "चल रहा है", "बताओ",
+                    "सुनाओ", "आज की", "आज", "की", "का", "में", "पर"))
+                if (topic.isBlank()) "" to "आज" else topic to topic
+            }
+        }
+        isAnswering = true
+        speak("हाँ बाबू, एक मिनट, $label की खबरें लाती हूँ!")
+        Thread {
+            val headlines = try { fetchHeadlines(query) } catch (e: Exception) { emptyList() }
+            isAnswering = false
+            if (headlines.isEmpty()) speak("बाबू, अभी खबरें नहीं मिल पाईं")
+            else speak("बाबू, $label की बड़ी खबरें सुनो: " +
+                headlines.mapIndexed { i, h -> "${i + 1}. $h" }.joinToString("। "))
+        }.start()
+    }
+
+    private fun fetchHeadlines(query: String): List<String> {
+        val url = if (query.isBlank())
+            "https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi"
+        else
+            "https://news.google.com/rss/search?q=" + Uri.encode(query) +
+                "&hl=hi&gl=IN&ceid=IN:hi"
+        val xml = httpGet(url) ?: return emptyList()
+        val titles = Regex("<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(xml).map { it.groupValues[1] }.toList()
+        // First <title> is the feed name, skip it.
+        return titles.drop(1).map { raw ->
+            raw.replace("<![CDATA[", "").replace("]]>", "")
+                .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
+                .replace("&lt;", "<").replace("&gt;", ">")
+                .substringBeforeLast(" - ").trim()
+        }.filter { it.length >= 20 && !it.contains("Google समाचार") && !it.contains("BBC News") }.distinct().take(4)
     }
 
     // ---------------- Internet Q&A (v3.3) ----------------
