@@ -147,10 +147,13 @@ class AssistantService : Service() {
         } catch (e: Exception) {}
         try {
             val vib = getSystemService(Vibrator::class.java)
-            if (Build.VERSION.SDK_INT >= 26)
+            if (Build.VERSION.SDK_INT >= 26) {
                 vib?.vibrate(VibrationEffect.createOneShot(70,
                     VibrationEffect.DEFAULT_AMPLITUDE))
-            else @Suppress("DEPRECATION") vib?.vibrate(70)
+            } else {
+                @Suppress("DEPRECATION")
+                vib?.vibrate(70)
+            }
         } catch (e: Exception) {}
     }
 
