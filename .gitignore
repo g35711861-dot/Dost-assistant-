@@ -4,3 +4,9 @@ build/
 app/build/
 local.properties
 .idea/
+
+# Signing keys must never be committed (repo is public)
+*.keystore
+*.p12
+*.jks
+dost-debug-keystore.b64

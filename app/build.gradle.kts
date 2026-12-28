@@ -1,20 +1,20 @@
+import java.io.File
 import java.net.URL
-import java.util.Base64
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
-// Fixed debug keystore (base64 text in repo, decoded at build time) so every
-// CI build has the SAME signature and updates install over the old app.
-val dostKeystoreFile = layout.buildDirectory.file("dost-debug.p12").get().asFile
-val dostKeystoreB64 = file("dost-debug-keystore.b64")
-if (dostKeystoreB64.exists()) {
-    dostKeystoreFile.parentFile.mkdirs()
-    dostKeystoreFile.writeBytes(
-        Base64.getMimeDecoder().decode(dostKeystoreB64.readText()))
-}
+// Signing key lives OUTSIDE the repo (repo is public — never commit a
+// keystore). Local builds use $DOST_KEYSTORE or
+// ~/workspace/dost-signing/dost-debug.keystore when present, so updates
+// keep the same signature. Without it (e.g. GitHub Actions), Gradle's
+// default debug signing is used.
+val dostKeystoreFile: File? = listOfNotNull(
+    System.getenv("DOST_KEYSTORE")?.let { File(it) },
+    File(System.getProperty("user.home"), "workspace/dost-signing/dost-debug.keystore")
+).firstOrNull { it.exists() }
 
 // Download the offline Hindi voice model in CI (44 MB, too big to commit).
 // It lands in assets/model-hi and is bundled into the APK.
@@ -89,19 +89,22 @@ android {
         applicationId = "com.manish.dost"
         minSdk = 26
         targetSdk = 34
-        versionCode = 29
-        versionName = "6.1"
+        versionCode = 30
+        versionName = "6.2"
         // Vosk ships native libs for these ABIs; keep APK lean.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
         getByName("debug") {
-            storeFile = dostKeystoreFile
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-            storeType = "PKCS12"
+            if (dostKeystoreFile != null) {
+                storeFile = dostKeystoreFile
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+                storeType = "PKCS12"
+            }
+            // else: leave Gradle's default debug signing untouched
         }
     }
 
