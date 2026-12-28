@@ -212,6 +212,7 @@ class AssistantService : Service() {
     }
 
     private fun onSpeechStart() {
+        muteGoogleBeep(false) // v5.8 TTS must be audible
         // v5.6: while JARVIS speaks, mic returns to Vosk grammar so
         // only चुप रहो/stop interrupts and the cloud recognizer can
         // never hear JARVIS's own voice as a command.
@@ -1314,9 +1315,15 @@ class AssistantService : Service() {
         googleBeepMuted = mute
         try {
             val am = getSystemService(AudioManager::class.java)
-            am?.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                if (mute) AudioManager.ADJUST_MUTE
-                else AudioManager.ADJUST_UNMUTE, 0)
+            // v5.8: Google beep stream varies by phone (vivo uses
+            // notification/system). Mute all three for the WHOLE
+            // Google session incl. restarts; unmute only for TTS.
+            for (stream in intArrayOf(AudioManager.STREAM_MUSIC,
+                    AudioManager.STREAM_NOTIFICATION,
+                    AudioManager.STREAM_SYSTEM))
+                am?.adjustStreamVolume(stream,
+                    if (mute) AudioManager.ADJUST_MUTE
+                    else AudioManager.ADJUST_UNMUTE, 0)
         } catch (e: Exception) {}
     }
 
@@ -1351,7 +1358,7 @@ class AssistantService : Service() {
         overlay?.state = DostOverlay.State.LISTENING
         setStatus("🟢 अब बोलो, सुन रहा हूँ")
         // Let AudioRecord release before Google opens the mic.
-        handler.postDelayed({ if (googleActive && !destroyed) startGoogleSession() }, 500)
+        handler.postDelayed({ if (googleActive && !destroyed) startGoogleSession() }, 200)
     }
 
     private fun startGoogleSession() {
@@ -1416,7 +1423,7 @@ class AssistantService : Service() {
 
     private val googleListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            handler.postDelayed({ muteGoogleBeep(false) }, 300)
+            // v5.8: stay muted — unmuting here made end/restart beep audible
             overlay?.state = DostOverlay.State.LISTENING
         }
         override fun onBeginningOfSpeech() {
@@ -1428,7 +1435,7 @@ class AssistantService : Service() {
             micLevel = ((rmsdB + 2f) * 8f).toInt().coerceIn(0, 100)
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() { muteGoogleBeep(false) }
+        override fun onEndOfSpeech() { /* v5.8 stay muted through restart */ }
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -1441,7 +1448,7 @@ class AssistantService : Service() {
         }
 
         override fun onResults(results: Bundle?) {
-            muteGoogleBeep(false)
+            // v5.8 stay muted; onSpeechStart unmutes if JARVIS replies
             if (destroyed) return
             // v5.7 self-echo: a Google session started before TTS can
             // still deliver JARVIS's own voice. During TTS + 900ms
@@ -1460,9 +1467,28 @@ class AssistantService : Service() {
                 SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
             val conf = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
             // Score ALL alternatives: confidence + command keywords.
+            // v5.8 antonym guard: "flashlight on करो" was heard as
+            // "flashlight बंद करो". If ANY alternative says on/चालू,
+            // a बंद-only alternative loses heavily (unless it is the
+            // top alternative with high confidence) — and vice versa.
+            // Never flip an on/off command on a weak alternative.
+            val onWords = listOf("चालू", "चालु", "ऑन", "जलाओ", "जला", "खोलो")
+            val offWords = listOf("बंद", "बन्द", "ऑफ", "बुझाओ", "बुझा")
+            fun hasOn(t: String) = onWords.any { t.contains(it) } ||
+                t.lowercase(Locale.ROOT).split(" ").any { it == "on" || it == "open" }
+            fun hasOff(t: String) = offWords.any { t.contains(it) } ||
+                t.lowercase(Locale.ROOT).split(" ").any { it == "off" }
+            val anyOn = texts.any { hasOn(it) }
+            val anyOff = texts.any { hasOff(it) }
             val ranked = texts.mapIndexed { i, txt ->
-                txt.trim() to (scoreText(txt) +
-                    ((conf?.getOrNull(i) ?: 0f) * 40).toInt() - i * 2)
+                var sc = scoreText(txt) +
+                    ((conf?.getOrNull(i) ?: 0f) * 40).toInt() - i * 2
+                val topConfident = i == 0 && (conf?.getOrNull(0) ?: 0f) >= 0.75f
+                if (!topConfident) {
+                    if (anyOn && hasOff(txt) && !hasOn(txt)) sc -= 90
+                    if (anyOff && hasOn(txt) && !hasOff(txt)) sc -= 90
+                }
+                txt.trim() to sc
             }.filter { it.first.isNotBlank() && !isEchoStrong(it.first) }
                 .sortedByDescending { it.second }
             lastAlternatives = ranked.take(3).joinToString(" | ") { it.first }
@@ -1490,7 +1516,7 @@ class AssistantService : Service() {
         }
 
         override fun onError(error: Int) {
-            muteGoogleBeep(false)
+            // v5.8 stay muted through quiet restart
             if (destroyed) return
             val now = System.currentTimeMillis()
             when (error) {
@@ -1504,7 +1530,7 @@ class AssistantService : Service() {
                     else handler.postDelayed({
                         if (googleActive) startGoogleSession()
                         else maybeStartGoogle()
-                    }, 400)
+                    }, 120)
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                     lastGoogleError = "Google recognizer busy (error $error)"
@@ -1792,6 +1818,7 @@ class AssistantService : Service() {
     }
 
     private fun setStatus(text: String, notify: Boolean = true) {
+        if (text == lastStatus) return // v5.8 no flicker on restart
         lastStatus = text
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, text))
         if (notify && !destroyed) {

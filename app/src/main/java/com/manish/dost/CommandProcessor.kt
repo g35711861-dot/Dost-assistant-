@@ -339,6 +339,17 @@ class CommandProcessor(private val context: Context) {
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
         cmd = repairCallMishear(normalizeLocal(cmd))
 
+        // v5.8: answer to "चालू करूँ या बंद?"
+        if (pendingTorchAsk) {
+            val v = parseOnOff(cmd, torchOn)
+            val toks = cmd.split(" ")
+            val explicit = toks.any { it in setOf("चालू","चालु","ऑन","on","जलाओ","बंद","बन्द","ऑफ","off","बुझाओ") }
+            if (explicit && v != null) {
+                pendingTorchAsk = false; setTorch(v); return true
+            }
+            pendingTorchAsk = false
+        }
+
         // v5.6: answer to a pending contact choice/confirmation
         // ("पहला" / "हाँ" / पूरा नाम / "नहीं") comes first.
         if (pendingChoices != null && handleContactChoice(cmd)) return true
@@ -474,7 +485,7 @@ class CommandProcessor(private val context: Context) {
                 navigate("recents"); true
             }
             containsAny(cmd, "flashlight", "torch", "टॉर्च", "टार्च", "फ्लैशलाइट", "फ्लैश", "flash", "बत्ती", "लाइट", "light") -> {
-                setTorch(parseOnOff(cmd, torchOn)); true
+                torchCommand(cmd); true
             }
             containsAny(cmd, "lock", "लॉक", "बंद करो phone", "phone बंद", "फ़ोन बंद", "फोन बंद", "phone band karo", "mobile lock") -> {
                 lockPhone(); true
@@ -791,7 +802,7 @@ class CommandProcessor(private val context: Context) {
             return true
         }
         if (fuzzyHas(cmd, "torch", "टॉर्च", "टार्च", "flashlight", "फ्लैशलाइट", "लाइट", "बत्ती")) {
-            setTorch(parseOnOff(cmd, torchOn)); return true
+            torchCommand(cmd); return true
         }
         if (fuzzyHas(cmd, "back", "बैक") && fuzzyHas(cmd, "करो", "karo", "कर", "जाओ")) {
             navigate("back"); return true
@@ -1488,12 +1499,28 @@ class CommandProcessor(private val context: Context) {
         else speak("ये काम नहीं हो पाया दोस्त")
     }
 
-    /** On/off from misheard words: बंद/बन्द/ऑफ/बुझा vs चालू/ऑन/जला.
-     *  Neither heard -> toggle current state. */
-    private fun parseOnOff(cmd: String, current: Boolean): Boolean {
-        val off = fuzzyHas(cmd, "बंद", "बन्द", "ऑफ", "औफ", "off", "band", "बुझा", "बुझाओ", "बन")
-        val on = fuzzyHas(cmd, "चालू", "चालु", "ऑन", "on", "chalu", "जला", "जलाओ", "खोलो")
-        return when { off && !on -> false; on && !off -> true; else -> !current }
+    /** v5.8 on/off: EXACT tokens only. Fuzzy matching flipped
+     *  antonyms ("flashlight on करो" -> बंद). Both heard = null
+     *  (ambiguous -> ask, never do the opposite). Neither = toggle. */
+    private fun parseOnOff(cmd: String, current: Boolean): Boolean? {
+        val toks = cmd.split(" ").filter { it.isNotBlank() }
+        val off = toks.any { it in setOf("बंद", "बन्द", "ऑफ", "औफ", "off",
+            "band", "बुझा", "बुझाओ", "बुझा दो") } ||
+            containsAny(cmd, "बंद करो", "बन्द करो", "बंद कर", "off करो")
+        val on = toks.any { it in setOf("चालू", "चालु", "छालू", "ऑन", "on",
+            "chalu", "जला", "जलाओ", "खोलो", "open") } ||
+            containsAny(cmd, "चालू करो", "चालू कर", "on करो", "जला दो")
+        return when { off && on -> null; off -> false; on -> true
+            else -> !current }
+    }
+
+    private var pendingTorchAsk = false
+    private fun torchCommand(cmd: String) {
+        val v = parseOnOff(cmd, torchOn)
+        if (v == null) {
+            pendingTorchAsk = true; awaitingReply = true
+            speak("flashlight चालू करूँ या बंद करूँ दोस्त?")
+        } else setTorch(v)
     }
 
     private fun setTorch(on: Boolean) {
@@ -1658,6 +1685,8 @@ class CommandProcessor(private val context: Context) {
     private var pendingChoices: List<Triple<String, String, Int>>? = null
     private var pendingChoiceAction: String = "call" // call | sms
     private var pendingChoiceSms: String? = null
+    private var pendingChoiceAt = 0L
+    private var pendingChoiceReasked = false
 
     private fun askContactChoice(action: String,
                                  choices: List<Triple<String, String, Int>>,
@@ -1666,6 +1695,8 @@ class CommandProcessor(private val context: Context) {
         pendingChoices = choices
         pendingChoiceAction = action
         pendingChoiceSms = smsMessage
+        pendingChoiceAt = System.currentTimeMillis()
+        pendingChoiceReasked = false
         awaitingReply = true
         val verb = if (action == "sms") "message भेजूँ" else "call करूँ"
         if (choices.size == 1) {
@@ -1713,23 +1744,62 @@ class CommandProcessor(private val context: Context) {
         for (i in choices.indices) {
             if (tokens.any { it in ordinals[i] }) { execute(choices[i]); return true }
         }
-        if (containsAny(cmd, "हाँ", "हां", "yes", "करो", "लगाओ", "भेजो")) {
-            if (choices.size == 1) { execute(choices[0]); return true }
-            // "हाँ" alone with several matches is not a choice.
-            awaitingReply = true
-            speak("किसे? पहला, दूसरा बोलो या पूरा नाम बोलो"); return true
-        }
-        // Answer by name: token overlap with a choice's full name.
-        val heardTokens = normalizeName(cmd).split(" ").filter { it.length >= 3 }
+        // v5.8 NAME FIRST: "सतीश वर्मा के पास call करो" contains करो,
+        // which used to intercept before name matching -> समझ नहीं आया.
+        // Full name, first name, surname only (वर्मा), or repeated
+        // full call phrase all match a listed choice here.
+        val stop = setOf("के", "पास", "को", "कॉल", "call", "करो", "कर",
+            "लगाओ", "लगा", "phone", "फोन", "हाँ", "हां", "yes", "भेजो")
+        val heardTokens = normalizeName(cmd).split(" ")
+            .filter { it.length >= 3 && it !in stop }
         if (heardTokens.isNotEmpty()) {
-            val scored = choices.map { c ->
-                val ct = normalizeName(c.first).split(" ").filter { it.length >= 3 }
-                c to heardTokens.count { h -> ct.any { levenshtein(h, it) <= 1 } }
+            val scored = choices.map { ch ->
+                val ct = normalizeName(ch.first).split(" ")
+                    .filter { it.length >= 3 }
+                var sc = 0
+                for (h in heardTokens) for (t in ct) sc += when {
+                    h == t -> 10
+                    t.startsWith(h) || h.startsWith(t) -> 7
+                    levenshtein(h, t) <= 1 -> 6
+                    levenshtein(h, t) <= 2 && h.length >= 5 -> 3
+                    else -> 0 }
+                // surname match breaks ties between same first names
+                if (ct.size >= 2 && heardTokens.any {
+                        it == ct.last() || levenshtein(it, ct.last()) <= 1 })
+                    sc += 8
+                ch to sc
             }.filter { it.second > 0 }.sortedByDescending { it.second }
             if (scored.isNotEmpty() &&
                 (scored.size == 1 || scored[0].second > scored[1].second)) {
                 execute(scored[0].first); return true
             }
+            if (scored.size >= 2 && scored[0].second == scored[1].second) {
+                // tied (e.g. only "सतीश"): re-ask once, keep pending
+                awaitingReply = true
+                speak("कौन से वाले? पूरा नाम बोलो, जैसे " +
+                    choices.joinToString(" या ") { it.first })
+                return true
+            }
+        }
+        if (containsAny(cmd, "हाँ", "हां", "yes", "करो", "लगाओ", "भेजो")) {
+            if (choices.size == 1) { execute(choices[0]); return true }
+            awaitingReply = true
+            speak("किसे? पहला, दूसरा बोलो या पूरा नाम बोलो"); return true
+        }
+        // v5.8: never समझ नहीं आया / drop silently while pending.
+        // Within 60s, re-ask once and keep waiting; after that, drop.
+        // A clearly different new command takes over at once.
+        if (containsAny(cmd, "flashlight", "टॉर्च", "whatsapp", "youtube",
+                "alarm", "खबर", "news", "मौसम", "गाना", "कौन है", "क्या है")) {
+            clear(); return false
+        }
+        val age = System.currentTimeMillis() - pendingChoiceAt
+        if (age < 60_000 && !pendingChoiceReasked) {
+            pendingChoiceReasked = true; awaitingReply = true
+            speak("समझ नहीं आया दोस्त, किसे call करूँ? " +
+                choices.joinToString(", ") { it.first } +
+                " — पूरा नाम या पहला, दूसरा बोलो")
+            return true
         }
         // Not an answer: new command takes over, pending choice drops.
         clear()
