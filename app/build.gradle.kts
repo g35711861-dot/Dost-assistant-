@@ -89,8 +89,8 @@ android {
         applicationId = "com.manish.dost"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "6.0"
+        versionCode = 29
+        versionName = "6.1"
         // Vosk ships native libs for these ABIs; keep APK lean.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

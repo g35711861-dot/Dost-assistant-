@@ -337,7 +337,9 @@ class CommandProcessor(private val context: Context) {
         for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त"))
             cmd = cmd.replace(w, " ")
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
-        cmd = repairCallMishear(normalizeLocal(cmd))
+        // Normalize regional speech variants and conversational command forms
+        // before intent detection. Keep contact words/names intact.
+        cmd = normalizeCommandWords(repairCallMishear(normalizeLocal(cmd)))
 
         // v5.8: answer to "चालू करूँ या बंद?"
         if (pendingTorchAsk) {
@@ -695,6 +697,54 @@ class CommandProcessor(private val context: Context) {
         return c.replace(Regex("\\s+"), " ").trim()
     }
 
+    /**
+     * Convert common Hindi, English and Hinglish command-word variants to
+     * the canonical forms already understood by the command handlers.
+     * This is phrase-aware: it does not rewrite a contact name or treat
+     * standalone "पास" as a person/action.
+     */
+    private fun normalizeCommandWords(input: String): String {
+        var c = " $input "
+        val aliases = listOf(
+            // Call / phone
+            "कॉल कर दो" to "कॉल करो", "कॉल कर दीजिए" to "कॉल करो",
+            "कॉल करिए" to "कॉल करो", "कॉल रहा करो" to "कॉल करो",
+            "कॉल लगा दो" to "कॉल लगाओ", "कॉल लगाइए" to "कॉल लगाओ",
+            "फोन कर दो" to "फोन करो", "फ़ोन कर दो" to "फोन करो",
+            "फोन लगा दो" to "फोन लगाओ", "फ़ोन लगा दो" to "फोन लगाओ",
+            "फोन लगाइए" to "फोन लगाओ", "फ़ोन लगाइए" to "फोन लगाओ",
+            "फोन करा दो" to "फोन करो", "फोन कराओ" to "फोन करो",
+            "बात करा दो" to "बात कराओ", "बात करवा दो" to "बात कराओ",
+            "call kar do" to "call karo", "call kar dijiye" to "call karo",
+            "call laga do" to "call lagao", "phone kar do" to "phone karo",
+            "phone laga do" to "phone lagao",
+            // Open / close / start / stop
+            "ओपन कर दो" to "खोलो", "ओपन करो" to "खोलो",
+            "खोल दीजिए" to "खोलो", "खोल देना" to "खोलो",
+            "बंद कर दो" to "बंद करो", "बन्द कर दो" to "बंद करो",
+            "बंद कर दीजिए" to "बंद करो", "बन्द कर दीजिए" to "बंद करो",
+            "चालू कर दो" to "चालू करो", "चालू कर दीजिए" to "चालू करो",
+            "ऑन कर दो" to "ऑन करो", "ऑफ कर दो" to "ऑफ करो",
+            "रोक दो" to "रुको", "बंद हो जाओ" to "बंद करो",
+            "open karo" to "खोलो", "open kar do" to "खोलो",
+            "close karo" to "बंद करो", "close kar do" to "बंद करो",
+            "turn on" to "on", "turn off" to "off",
+            // Search / play / show / send / read
+            "ढूँढो" to "ढूंढो", "ढूंढ कर बताओ" to "search",
+            "खोज करो" to "search", "सर्च करो" to "search",
+            "बजा दो" to "बजाओ", "चला दो" to "चलाओ",
+            "प्ले कर दो" to "प्ले करो", "play kar do" to "play karo",
+            "दिखा दो" to "दिखाओ", "बता दो" to "बताओ",
+            "भेज दो" to "भेजो", "सेंड कर दो" to "send karo",
+            "पढ़कर सुनाओ" to "पढ़ो", "पढ़ के सुनाओ" to "पढ़ो",
+            "read out" to "read"
+        )
+        for ((from, to) in aliases.sortedByDescending { it.first.length }) {
+            c = c.replace(from, to)
+        }
+        return c.replace(Regex("\\s+"), " ").trim()
+    }
+
     /** True if any token in cmd is within edit-distance 1 of a keyword. */
     private fun fuzzyHas(cmd: String, vararg keywords: String): Boolean {
         val tokens = cmd.split(" ").filter { it.isNotBlank() }
@@ -726,15 +776,15 @@ class CommandProcessor(private val context: Context) {
         val tokens = cmd.split(" ").filter { it.isNotBlank() }
         val callWords = setOf("कॉल", "call", "काल", "कोल", "कौल",
             "फोन", "फ़ोन", "phone", "फॉन", "डायल", "dial",
-            "अनुसार", "अनुसर", "अनुसा", "अनसार")
-        val verbs = setOf("करो", "कर", "करदो", "लगाओ", "लगा", "लगादो",
-            "karo", "kar", "lagao", "laga")
+            "अनुसार", "अनुसर", "अनुसा", "अनसार", "बात")
+        val verbs = setOf("करो", "कर", "करदो", "कराओ", "करवा", "लगाओ", "लगा", "लगादो",
+            "karo", "kar", "karao", "lagao", "laga")
         for (i in tokens.indices) {
             if (tokens[i] !in callWords) continue
             val prev = tokens.getOrNull(i - 1)
             val next = tokens.getOrNull(i + 1)
             if (next in verbs) return true
-            if (prev == "पास" || prev == "को" || prev == "ko") return true
+            if (prev == "पास" || prev == "को" || prev == "ko" || prev == "से" || prev == "se") return true
             if (i == 0 && tokens.size >= 2) return true // "call Satish"
         }
         return hasExplicitCall(cmd)
@@ -1576,7 +1626,9 @@ class CommandProcessor(private val context: Context) {
             != PackageManager.PERMISSION_GRANTED) return null
         val heard = cmd.split(" ")
             .filter { !isFamousName(it) && !containsAny(it, "कौन", "क्या", "कब",
-                "कहाँ", "कैसे", "क्यों", "कॉल", "call", "फोन", "phone") }
+                "कहाँ", "कैसे", "क्यों", "कॉल", "call", "फोन", "phone",
+                "के", "पास", "यहाँ", "यहां", "घर", "नंबर", "मोबाइल",
+                "करो", "कर", "लगाओ", "लगा", "बात", "कराओ", "please") }
             .map { normalizeName(it) }.filter { it.length >= 3 }
         if (heard.isEmpty()) return null
         var best: String? = null; var bestScore = 0
@@ -1609,7 +1661,8 @@ class CommandProcessor(private val context: Context) {
     /** "सतीश वर्मा को call करो" / "सतीश वर्मा के पास call करो" / "call Satish Verma" -> name */
     private fun extractCallName(cmd: String): String {
         val fillers = listOf(
-            "के पास", "ke paas", "ke pass", "को", "ko", "पर", "par", "से", "se",
+            "के पास", "के यहाँ", "के यहां", "के घर", "के नंबर पर", "के मोबाइल पर",
+            "ke paas", "ke pass", "ke yahan", "ke ghar", "को", "ko", "पर", "par", "से", "se",
             "call karo", "call kar do", "call kar", "call", "कॉल करो", "कॉल कर", "कॉल",
             "phone lagao", "phone laga do", "phone karo", "phone kar", "phone",
             "फोन लगाओ", "फ़ोन लगाओ", "फोन करो", "फोन", "फ़ोन",
@@ -1919,7 +1972,9 @@ class CommandProcessor(private val context: Context) {
     private fun normalizeName(raw: String): String {
         var s = raw.lowercase(Locale.ROOT).trim()
         val dict = mapOf(
-            "सतीश" to "satish", "वर्मा" to "verma", "शर्मा" to "sharma",
+            "सतीश" to "satish", "सतीस" to "satish", "सतिश" to "satish",
+            "सतीश्" to "satish", "वर्मा" to "verma", "वर्म" to "verma",
+            "शर्मा" to "sharma",
             "मम्मी" to "mummy", "माँ" to "maa", "मां" to "maa", "पापा" to "papa",
             "भाई" to "bhai", "बहन" to "behen", "दोस्त" to "dost",
             "कुमार" to "kumar", "सिंह" to "singh", "यादव" to "yadav",
