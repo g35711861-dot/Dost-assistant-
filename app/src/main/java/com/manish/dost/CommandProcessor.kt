@@ -337,7 +337,7 @@ class CommandProcessor(private val context: Context) {
         for (w in listOf("hey dost", "hello dost", "हे दोस्त", "हेलो दोस्त"))
             cmd = cmd.replace(w, " ")
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
-        cmd = normalizeLocal(cmd)
+        cmd = repairCallMishear(normalizeLocal(cmd))
 
         // v5.6: answer to a pending contact choice/confirmation
         // ("पहला" / "हाँ" / पूरा नाम / "नहीं") comes first.
@@ -645,6 +645,22 @@ class CommandProcessor(private val context: Context) {
         }
     }
 
+
+    /** v5.7 (Manish 28 Dec): Google hears "सतीश के पास call करो" as
+     *  "सतीश के पास अनुसार करो". अनुसार/अनुसर/अनुसा/अनसार after
+     *  के पास/को + करो is a call mishearing, never "according to".
+     *  Legit "नियम के अनुसार करो" (no के पास/को before) untouched. */
+    private fun repairCallMishear(cmd: String): String {
+        var c = cmd
+        val mis = "(?:अनुसार|अनुसर|अनुसा|अनसार|अनुसारो|अनुसारी|काल|कोल|कौल)"
+        c = c.replace(Regex("(के पास|को|ke paas|ko)\\s+$mis(\\s+(?:करो|कर|लगाओ|लगा|karo|kar))?"),
+            "$1 कॉल करो")
+        // "<name> अनुसार करो" with no rule/law context
+        if (!containsAny(c, "नियम", "कानून", "कहने", "बात के", "order", "आदेश"))
+            c = c.replace(Regex("\\s$mis\\s+(करो|कर|लगाओ)$"), " कॉल करो")
+        return c.replace(Regex("\\s+"), " ").trim()
+    }
+
     /**
      * Nagpuri/Khortha (झारखंड local) command words -> Hindi equivalents.
      * Google hi-IN hears these in Devanagari; parser then understands.
@@ -698,7 +714,8 @@ class CommandProcessor(private val context: Context) {
     private fun hasStrongCallPhrase(cmd: String): Boolean {
         val tokens = cmd.split(" ").filter { it.isNotBlank() }
         val callWords = setOf("कॉल", "call", "काल", "कोल", "कौल",
-            "फोन", "फ़ोन", "phone", "फॉन", "डायल", "dial")
+            "फोन", "फ़ोन", "phone", "फॉन", "डायल", "dial",
+            "अनुसार", "अनुसर", "अनुसा", "अनसार")
         val verbs = setOf("करो", "कर", "करदो", "लगाओ", "लगा", "लगादो",
             "karo", "kar", "lagao", "laga")
         for (i in tokens.indices) {
@@ -1571,7 +1588,7 @@ class CommandProcessor(private val context: Context) {
             "फोन लगाओ", "फ़ोन लगाओ", "फोन करो", "फोन", "फ़ोन",
             "dial karo", "dial", "डायल करो", "डायल",
             "बात कराओ", "बात करा दो", "बात करा", "बात", "lagao", "लगाओ", "लगा दो", "लगा",
-            "काल", "कोल", "कौल", "मोबाइल", "mobile", "पास", "karo", "करो", "कर दो", "कर",
+            "काल", "कोल", "कौल", "अनुसार", "अनुसर", "अनुसा", "अनसार", "मोबाइल", "mobile", "पास", "karo", "करो", "कर दो", "कर",
             "please", "ज़रा", "जरा", "zara", "मुझे", "mujhe", "my", "mera", "मेरा")
         var name = " $cmd "
         for (w in fillers.sortedByDescending { it.length }) name = name.replace(" $w ", " ")

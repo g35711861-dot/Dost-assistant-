@@ -237,7 +237,7 @@ class AssistantService : Service() {
         if (conversationMode)
             conversationUntil = System.currentTimeMillis() + 25000
         handler.removeCallbacks(resumeRunnable)
-        handler.postDelayed(resumeRunnable, COOLDOWN_MS)
+        handler.postDelayed(resumeRunnable, COOLDOWN_MS + ECHO_GRACE_MS)
     }
 
     override fun onCreate() {
@@ -1200,7 +1200,7 @@ class AssistantService : Service() {
         val overlap = h.count { it in sp }
         val recent = System.currentTimeMillis() - processor.lastSpeechEndedAt < 8000
         return (processor.isSpeaking || recent) &&
-            overlap >= 2 && overlap.toDouble() / h.size >= 0.5
+            overlap >= 2 && overlap.toDouble() / h.size >= 0.4
     }
 
     /** v5.5 phonetic repair: Vosk small model mishears common Hindi
@@ -1230,6 +1230,9 @@ class AssistantService : Service() {
         // Multi-word variants first, then single tokens.
         for ((k, v) in variants.entries.sortedByDescending { it.key.length })
             out = out.replace(" $k ", " $v ")
+        // v5.7: "सतीश के पास अनुसार करो" = call करो misheard.
+        out = out.replace(Regex("(के पास|को)\\s+(?:अनुसार|अनुसर|अनुसा|अनसार)(\\s+(?:करो|कर|लगाओ))?"),
+            "$1 कॉल करो")
         return out.replace(Regex("\\s+"), " ").trim()
     }
 
@@ -1246,6 +1249,9 @@ class AssistantService : Service() {
             "कब", "कहाँ", "कितना", "प्रधानमंत्री", "मुख्यमंत्री",
             "मौसम", "समय", "तारीख", "धन्यवाद", "कैसे हो")
         sc += keywords.count { l.contains(it) } * 25
+        val raw = t.lowercase(Locale.ROOT)
+        if (listOf("call", "कॉल", "काल", "कोल", "कौल").any { raw.contains(it) }) sc += 50
+        if (listOf("अनुसार", "अनुसर", "अनुसा", "अनसार").any { raw.contains(it) }) sc -= 20
         // Devanagari text from Hindi recognizer is usually the real
         // Hindi command; random Latin fragments score lower.
         if (t.any { it in '\u0900'..'\u097F' }) sc += 15
@@ -1319,6 +1325,13 @@ class AssistantService : Service() {
     private fun maybeStartGoogle() {
         if (destroyed || googleActive || !conversationMode || busy ||
             ttsActive || processor.isSpeaking || processor.isAnswering) return
+        // v5.7: never restart Google into own TTS tail (echo).
+        val tailWait = maxOf(ignoreUntil,
+            processor.lastSpeechEndedAt + 900) - System.currentTimeMillis()
+        if (tailWait > 0) {
+            handler.removeCallbacks(googleRestartCheck)
+            handler.postDelayed(googleRestartCheck, tailWait + 100); return
+        }
         if (System.currentTimeMillis() < googleFallbackUntil) {
             ensureListening(); return // Vosk fallback window
         }
@@ -1419,6 +1432,7 @@ class AssistantService : Service() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onPartialResults(partialResults: Bundle?) {
+            if (ttsActive || processor.isSpeaking) return
             val texts = partialResults?.getStringArrayList(
                 SpeechRecognizer.RESULTS_RECOGNITION) ?: return
             val best = texts.filter { it.isNotBlank() && !isEchoStrong(it) }
@@ -1429,6 +1443,19 @@ class AssistantService : Service() {
         override fun onResults(results: Bundle?) {
             muteGoogleBeep(false)
             if (destroyed) return
+            // v5.7 self-echo: a Google session started before TTS can
+            // still deliver JARVIS's own voice. During TTS + 900ms
+            // tail, only चुप रहो/stop is accepted; rest discarded.
+            if (ttsActive || processor.isSpeaking ||
+                System.currentTimeMillis() - processor.lastSpeechEndedAt < 900) {
+                val ts = results?.getStringArrayList(
+                    SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+                googleActive = false
+                val hit = ts.firstOrNull { isStrictInterrupt(it) && !isEchoStrong(it) }
+                if (hit != null) interruptSpeech(hit, ByteArray(0), null)
+                else handler.postDelayed({ maybeStartGoogle() }, 1000)
+                return
+            }
             val texts = results?.getStringArrayList(
                 SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
             val conf = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
@@ -1747,7 +1774,8 @@ class AssistantService : Service() {
         val alarm = has("alarm", "अलार्म", "timer", "टाइमर", "reminder") &&
             has("लगाओ", "set", "हटा", "बंद", "चालू", "मिनट", "बजे")
         val call = has("कॉल करो", "call करो", "फोन लगाओ", "कॉल लगाओ", "phone लगाओ",
-            "काल करो", "कोल करो", "कौल करो", "फोन करो", "के पास कॉल", "को कॉल")
+            "काल करो", "कोल करो", "कौल करो", "फोन करो", "के पास कॉल", "को कॉल",
+            "के पास अनुसार", "को अनुसार", "अनुसार करो")
         val search = has("search करो", "खोजो", "google पर", "गूगल पर")
         val help = has("क्या क्या कर सकते", "क्या-क्या कर सकते", "क्या कर सकते हो")
         val timeDate = has("कितने बजे", "समय क्या", "तारीख क्या", "आज कौन सा दिन")
