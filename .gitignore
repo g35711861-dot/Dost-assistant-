@@ -10,3 +10,7 @@ local.properties
 *.p12
 *.jks
 dost-debug-keystore.b64
+
+# Vosk models downloaded in CI, not committed
+app/src/main/assets/model-hi/
+app/src/main/assets/model-en/

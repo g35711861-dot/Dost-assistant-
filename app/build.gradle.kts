@@ -79,6 +79,12 @@ val downloadVoskEnModel by tasks.registering {
     }
 }
 tasks.named("preBuild") { dependsOn(downloadVoskEnModel) }
+// Ensure models exist before assets are merged (CI artifact was missing them).
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) {
+        dependsOn(downloadVoskModel, downloadVoskEnModel)
+    }
+}
 
 
 android {
