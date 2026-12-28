@@ -1656,7 +1656,10 @@ class CommandProcessor(private val context: Context) {
             // Never silently dial a guessed contact.
             plausibleMatches(matches).size > 1 ->
                 askContactChoice("call", plausibleMatches(matches), null)
-            matches[0].third >= 90 -> dialContact(matches[0].first, matches[0].second)
+            // Always ask before dialing, even for an exact text match.
+            // Speech recognition can turn "Satish Verma" into another
+            // valid contact name (for example "Papa"); a high fuzzy score
+            // is not proof that the spoken name was heard correctly.
             else -> askContactChoice("call", listOf(matches[0]), null)
         }
     }
@@ -1730,10 +1733,20 @@ class CommandProcessor(private val context: Context) {
                     "भेजने के लिए बोलो, हाँ भेजो")
             } else dialContact(choice.first, choice.second)
         }
-        if (containsAny(cmd, "रहने दो", "मत करो", "मत लगाओ", "cancel",
-                "नहीं करना") ||
-            (choices.size == 1 && cmd.trim() in setOf("नहीं", "नही", "no"))) {
-            clear(); speak("ठीक है दोस्त, call नहीं किया"); return true
+        val replyTokens = cmd.trim().lowercase(Locale.ROOT)
+            .split(Regex("\\s+"))
+        val negativeReply = replyTokens.any {
+            it in setOf("नहीं", "नही", "no", "न", "cancel")
+        } || containsAny(cmd, "रहने दो", "मत करो", "मत लगाओ", "नहीं करना")
+        val affirmativeReply = replyTokens.any {
+            it in setOf("हाँ", "हां", "हा", "जी", "yes", "yeah", "yep", "haan", "han", "ha", "ok", "okay", "ठीक")
+        }
+        // A clear NO must cancel before name matching; it must never become
+        // a positive confirmation just because the same contact was spoken.
+        if (negativeReply) {
+            clear()
+            speak("ठीक है दोस्त, call नहीं किया")
+            return true
         }
         val ordinals = listOf(
             listOf("पहला", "पहले", "पहली", "1", "one", "first"),
@@ -1781,7 +1794,14 @@ class CommandProcessor(private val context: Context) {
                 return true
             }
         }
-        if (containsAny(cmd, "हाँ", "हां", "yes", "करो", "लगाओ", "भेजो")) {
+        // If the user clearly says a different contact + call command,
+        // treat it as a NEW request, not confirmation of the previous guess.
+        // This prevents "Papa ko call karo" from confirming a pending Satish call.
+        if (hasExplicitCall(cmd) && heardTokens.isNotEmpty()) {
+            clear()
+            return false
+        }
+        if (affirmativeReply) {
             if (choices.size == 1) { execute(choices[0]); return true }
             awaitingReply = true
             speak("किसे? पहला, दूसरा बोलो या पूरा नाम बोलो"); return true

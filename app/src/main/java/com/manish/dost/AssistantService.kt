@@ -125,6 +125,7 @@ class AssistantService : Service() {
     @Volatile private var googleFailStreak = 0
     @Volatile private var googleFallbackUntil = 0L
     @Volatile private var googleBeepMuted = false
+    @Volatile private var googleSegmentSeen = false
     private var contactHintsCache: ArrayList<String>? = null
     private var contactHintsAt = 0L
     private val googleRestartCheck: Runnable = Runnable {
@@ -214,19 +215,29 @@ class AssistantService : Service() {
     }
 
     private fun onSpeechStart() {
-        muteGoogleBeep(false) // v5.8 TTS must be audible
-        // v5.6: while JARVIS speaks, mic returns to Vosk grammar so
-        // only चुप रहो/stop interrupts and the cloud recognizer can
-        // never hear JARVIS's own voice as a command.
-        handler.post {
-            if (googleActive) stopGoogle(restartVosk = true)
-            else ensureListening()
-        }
-        overlay?.state = DostOverlay.State.SPEAKING
-        setStatus("🟠 बोल रहा हूँ — चुप रहो बोलो तो रुकूँगा")
+        // Mark TTS active first so no queued recognizer callback can start
+        // another listening session while the assistant is speaking.
         ttsActive = true
         ignoreUntil = Long.MAX_VALUE / 2
+        handler.removeCallbacks(googleRestartCheck)
         handler.removeCallbacks(resumeRunnable)
+        // Interrupt the local AudioRecord thread immediately; this is safe
+        // from the TTS callback thread and prevents it sampling speaker echo.
+        stopVoskStream()
+
+        val stopCapture = Runnable {
+            // Half-duplex audio: release Google before TTS output.
+            // Restart the appropriate listener only after the TTS cooldown.
+            stopGoogle(restartVosk = false)
+            overlay?.state = DostOverlay.State.SPEAKING
+            setStatus("🟠 Jarvis बोल रहा है — जवाब पूरा होने तक mic शांत रहेगा")
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopCapture.run()
+        } else {
+            handler.post(stopCapture)
+        }
+
         handler.removeCallbacks(speechWatchdog)
         handler.postDelayed(speechWatchdog, 30000)
     }
@@ -235,7 +246,7 @@ class AssistantService : Service() {
         if (!ttsActive) return
         ttsActive = false
         handler.removeCallbacks(speechWatchdog)
-        // Cooldown + echo grace: discard audio, stream keeps running.
+        // Cooldown + echo grace: keep both capture engines stopped until resumeRunnable restarts the correct one.
         ignoreUntil = System.currentTimeMillis() + COOLDOWN_MS + ECHO_GRACE_MS
         if (conversationMode)
             conversationUntil = System.currentTimeMillis() + 25000
@@ -1253,7 +1264,9 @@ class AssistantService : Service() {
             "मौसम", "समय", "तारीख", "धन्यवाद", "कैसे हो")
         sc += keywords.count { l.contains(it) } * 25
         val raw = t.lowercase(Locale.ROOT)
-        if (listOf("call", "कॉल", "काल", "कोल", "कौल").any { raw.contains(it) }) sc += 50
+        // Only explicit CALL spellings get the intent boost. Ambiguous
+        // words like काल/कोल/कौल must not outrank a better transcript.
+        if (listOf("call", "कॉल").any { raw.contains(it) }) sc += 30
         if (listOf("अनुसार", "अनुसर", "अनुसा", "अनसार").any { raw.contains(it) }) sc -= 20
         // Devanagari text from Hindi recognizer is usually the real
         // Hindi command; random Latin fragments score lower.
@@ -1407,7 +1420,10 @@ class AssistantService : Service() {
     private fun startGoogleSession() {
         if (destroyed || !googleActive) return
         if (ttsActive || processor.isSpeaking || busy) {
-            googleActive = false; ensureListening(); return
+            // Do not reopen AudioRecord while TTS is active or a command is
+            // still being processed. resumeRunnable owns the next restart.
+            googleActive = false
+            return
         }
         try {
             if (googleRecognizer == null) {
@@ -1452,6 +1468,19 @@ class AssistantService : Service() {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             }
+            if (Build.VERSION.SDK_INT >= 33) {
+                // Keep one recognition session open across short utterances
+                // when the installed speech provider supports segmented mode.
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    1300
+                )
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS
+                )
+            }
+            googleSegmentSeen = false
             muteGoogleBeep(true)
             googleSessionAt = System.currentTimeMillis()
             googleRecognizer?.startListening(intent)
@@ -1467,6 +1496,7 @@ class AssistantService : Service() {
         try { googleRecognizer?.cancel() } catch (e: Exception) {}
         try { googleRecognizer?.destroy() } catch (e: Exception) {}
         googleRecognizer = null
+        googleSegmentSeen = false
         muteGoogleBeep(false)
         if (restartVosk && !destroyed)
             handler.postDelayed({ ensureListening() }, 400)
@@ -1490,108 +1520,157 @@ class AssistantService : Service() {
         setStatus("🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
     }
 
-    private val googleListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            // v5.8: stay muted — unmuting here made end/restart beep audible
-            overlay?.state = DostOverlay.State.LISTENING
+    /**
+     * Google alternatives are already ordered by the recognition service.
+     * Prefer an available confidence score; never let our command-keyword
+     * heuristic promote a different contact name above the recognizer's best
+     * hypothesis (that caused names such as Satish/Papa to be swapped).
+     */
+    private fun bestGoogleTranscript(results: Bundle?): String {
+        val texts = results?.getStringArrayList(
+            SpeechRecognizer.RESULTS_RECOGNITION) ?: return ""
+        val valid = texts.mapIndexedNotNull { index, value ->
+            val candidate = value.trim()
+            if (candidate.isBlank()) null else index to candidate
         }
-        override fun onBeginningOfSpeech() {
-            googleFailStreak = 0
-            conversationUntil = System.currentTimeMillis() + 30000
-            overlay?.state = DostOverlay.State.LISTENING
-        }
-        override fun onRmsChanged(rmsdB: Float) {
-            micLevel = ((rmsdB + 2f) * 8f).toInt().coerceIn(0, 100)
-        }
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() { /* v5.8 stay muted through restart */ }
-        override fun onEvent(eventType: Int, params: Bundle?) {}
+        if (valid.isEmpty()) return ""
 
-        override fun onPartialResults(partialResults: Bundle?) {
-            if (ttsActive || processor.isSpeaking) return
-            val texts = partialResults?.getStringArrayList(
-                SpeechRecognizer.RESULTS_RECOGNITION) ?: return
-            val best = texts.filter { it.isNotBlank() && !isEchoStrong(it) }
-                .maxByOrNull { scoreText(it) } ?: return
-            if (best != lastHeard) { lastHeard = best; broadcastLevel() }
+        val confidence = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+        val scored = valid.filter { (index, _) ->
+            confidence?.getOrNull(index)?.let { it >= 0f } == true
+        }
+        return if (scored.isNotEmpty()) {
+            scored.maxByOrNull { (index, _) -> confidence?.getOrNull(index) ?: -1f }
+                ?.second.orEmpty()
+        } else {
+            // Android providers normally return alternatives in best-first order.
+            valid.first().second
+        }
+    }
+
+    private fun handleGoogleResults(results: Bundle?, sessionFinished: Boolean) {
+        if (destroyed || !googleActive) return
+        val texts = results?.getStringArrayList(
+            SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+
+        // A late result can arrive as TTS begins. Never interpret the
+        // assistant's own speech as a new command.
+        if (ttsActive || processor.isSpeaking ||
+            System.currentTimeMillis() - processor.lastSpeechEndedAt < 900) {
+            val hit = texts.firstOrNull { isStrictInterrupt(it) && !isEchoStrong(it) }
+            if (hit != null) interruptSpeech(hit, ByteArray(0), null)
+            if (sessionFinished) googleActive = false
+            return
         }
 
-        override fun onResults(results: Bundle?) {
-            // v5.8 stay muted; onSpeechStart unmutes if JARVIS replies
-            if (destroyed) return
-            // v5.7 self-echo: a Google session started before TTS can
-            // still deliver JARVIS's own voice. During TTS + 900ms
-            // tail, only चुप रहो/stop is accepted; rest discarded.
-            if (ttsActive || processor.isSpeaking ||
-                System.currentTimeMillis() - processor.lastSpeechEndedAt < 900) {
-                val ts = results?.getStringArrayList(
-                    SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
-                googleActive = false
-                val hit = ts.firstOrNull { isStrictInterrupt(it) && !isEchoStrong(it) }
-                if (hit != null) interruptSpeech(hit, ByteArray(0), null)
-                else handler.postDelayed({ maybeStartGoogle() }, 1000)
-                return
+        val best = bestGoogleTranscript(results)
+        lastAlternatives = texts.filter { it.isNotBlank() }.take(3).joinToString(" | ")
+        if (sessionFinished) googleActive = false
+        if (best.isBlank()) {
+            if (sessionFinished) {
+                handler.removeCallbacks(googleRestartCheck)
+                handler.postDelayed(googleRestartCheck, 350)
             }
-            val texts = results?.getStringArrayList(
-                SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
-            val conf = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-            // Score ALL alternatives: confidence + command keywords.
-            // v5.8 antonym guard: "flashlight on करो" was heard as
-            // "flashlight बंद करो". If ANY alternative says on/चालू,
-            // a बंद-only alternative loses heavily (unless it is the
-            // top alternative with high confidence) — and vice versa.
-            // Never flip an on/off command on a weak alternative.
-            val onWords = listOf("चालू", "चालु", "ऑन", "जलाओ", "जला", "खोलो")
-            val offWords = listOf("बंद", "बन्द", "ऑफ", "बुझाओ", "बुझा")
-            fun hasOn(t: String) = onWords.any { t.contains(it) } ||
-                t.lowercase(Locale.ROOT).split(" ").any { it == "on" || it == "open" }
-            fun hasOff(t: String) = offWords.any { t.contains(it) } ||
-                t.lowercase(Locale.ROOT).split(" ").any { it == "off" }
-            val anyOn = texts.any { hasOn(it) }
-            val anyOff = texts.any { hasOff(it) }
-            val ranked = texts.mapIndexed { i, txt ->
-                var sc = scoreText(txt) +
-                    ((conf?.getOrNull(i) ?: 0f) * 40).toInt() - i * 2
-                val topConfident = i == 0 && (conf?.getOrNull(0) ?: 0f) >= 0.75f
-                if (!topConfident) {
-                    if (anyOn && hasOff(txt) && !hasOn(txt)) sc -= 90
-                    if (anyOff && hasOn(txt) && !hasOff(txt)) sc -= 90
-                }
-                txt.trim() to sc
-            }.filter { it.first.isNotBlank() && !isEchoStrong(it.first) }
-                .sortedByDescending { it.second }
-            lastAlternatives = ranked.take(3).joinToString(" | ") { it.first }
-            val best = ranked.firstOrNull()?.first.orEmpty()
-            googleActive = false // session done; mic free again
-            if (best.isBlank()) {
-                handler.postDelayed({ maybeStartGoogle() }, 350); return
-            }
-            googleFailStreak = 0
-            lastEngine = "Google online (hi-IN)"
-            lastHeard = best; broadcastLevel()
-            conversationMode = true
-            conversationUntil = System.currentTimeMillis() + 30000
-            val text = normalizeHeard(best)
-            val rest = afterWake(text)
-            when {
-                rest != null && rest.length < 3 -> wakeSignal(greet = true)
-                rest != null -> executeCommand(rest, best)
-                else -> executeCommand(text, best)
-            }
-            // Silent actions (no TTS) still continue the conversation
-            // on Google; spoken replies restart it via resumeRunnable.
+            return
+        }
+
+        googleFailStreak = 0
+        lastEngine = "Google online (hi-IN)"
+        lastHeard = best
+        broadcastLevel()
+        conversationMode = true
+        conversationUntil = System.currentTimeMillis() + 30000
+        val recognized = normalizeHeard(best)
+        val rest = afterWake(recognized)
+        when {
+            rest != null && rest.length < 3 -> wakeSignal(greet = true)
+            rest != null -> executeCommand(rest, best)
+            else -> executeCommand(recognized, best)
+        }
+
+        // Segmented sessions remain open after each segment. For providers
+        // that do not support them, the normal onResults path restarts once.
+        if (sessionFinished) {
             handler.removeCallbacks(googleRestartCheck)
             handler.postDelayed(googleRestartCheck, 1000)
         }
+    }
+
+    private val googleListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (!ttsActive) overlay?.state = DostOverlay.State.LISTENING
+        }
+
+        override fun onBeginningOfSpeech() {
+            googleFailStreak = 0
+            googleSessionAt = System.currentTimeMillis()
+            conversationUntil = System.currentTimeMillis() + 30000
+            if (!ttsActive) overlay?.state = DostOverlay.State.LISTENING
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {
+            micLevel = ((rmsdB + 2f) * 8f).toInt().coerceIn(0, 100)
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!googleActive || ttsActive || processor.isSpeaking) return
+            val texts = partialResults?.getStringArrayList(
+                SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+            val best = texts.firstOrNull { it.isNotBlank() && !isEchoStrong(it) } ?: return
+            if (best != lastHeard) {
+                lastHeard = best
+                broadcastLevel()
+            }
+        }
+
+        @android.annotation.TargetApi(33)
+        override fun onSegmentResults(segmentResults: Bundle) {
+            if (!googleActive || ttsActive || processor.isSpeaking) return
+            googleSegmentSeen = true
+            googleSessionAt = System.currentTimeMillis()
+            handleGoogleResults(segmentResults, sessionFinished = false)
+        }
+
+        @android.annotation.TargetApi(33)
+        override fun onEndOfSegmentedSession() {
+            if (destroyed || !googleActive) return
+            googleActive = false
+            if (!ttsActive && !processor.isSpeaking && conversationMode) {
+                handler.removeCallbacks(googleRestartCheck)
+                handler.postDelayed(googleRestartCheck, 250)
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (destroyed || !googleActive) return
+            // Some providers may deliver a final aggregate after segment
+            // callbacks. The segments have already been processed; ignore
+            // that aggregate to prevent executing the same command twice.
+            if (googleSegmentSeen) {
+                googleActive = false
+                if (!ttsActive && !processor.isSpeaking && conversationMode) {
+                    handler.removeCallbacks(googleRestartCheck)
+                    handler.postDelayed(googleRestartCheck, 250)
+                }
+                return
+            }
+            handleGoogleResults(results, sessionFinished = true)
+        }
 
         override fun onError(error: Int) {
-            // v5.8 stay muted through quiet restart
-            if (destroyed) return
+            if (destroyed || !googleActive) return
+            if (ttsActive || processor.isSpeaking) {
+                googleActive = false
+                return
+            }
             val now = System.currentTimeMillis()
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    // Silence: quiet restart while conversation lives.
                     lastGoogleError = "Google: आवाज़ नहीं आई (error $error)"
                     googleFailStreak++
                     if (!conversationMode || now > conversationUntil ||
@@ -1599,7 +1678,7 @@ class AssistantService : Service() {
                     else handler.postDelayed({
                         if (googleActive) startGoogleSession()
                         else maybeStartGoogle()
-                    }, 120)
+                    }, 250)
                 }
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                     lastGoogleError = "Google recognizer busy (error $error)"
