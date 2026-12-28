@@ -125,6 +125,8 @@ class AssistantService : Service() {
     @Volatile private var googleFailStreak = 0
     @Volatile private var googleFallbackUntil = 0L
     @Volatile private var googleBeepMuted = false
+    private var contactHintsCache: ArrayList<String>? = null
+    private var contactHintsAt = 0L
     private val googleRestartCheck: Runnable = Runnable {
         if (!destroyed && conversationMode && !busy && !ttsActive &&
             !processor.isSpeaking && !processor.isAnswering)
@@ -1361,6 +1363,47 @@ class AssistantService : Service() {
         handler.postDelayed({ if (googleActive && !destroyed) startGoogleSession() }, 200)
     }
 
+    /**
+     * Return a bounded list of saved contact display names to bias online
+     * speech recognition toward real names. Never reads phone numbers.
+     */
+    private fun getContactRecognitionHints(): ArrayList<String> {
+        // Cache for 5 minutes: Google sessions restart often and querying
+        // contacts on every restart would waste battery/CPU.
+        val now = System.currentTimeMillis()
+        contactHintsCache?.let { if (now - contactHintsAt < 300_000) return ArrayList(it) }
+        val hints = ArrayList<String>()
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) !=
+            PackageManager.PERMISSION_GRANTED) return hints
+
+        try {
+            contentResolver.query(
+                android.provider.ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(android.provider.ContactsContract.Contacts.DISPLAY_NAME),
+                null, null,
+                android.provider.ContactsContract.Contacts.DISPLAY_NAME + " ASC"
+            )?.use { cursor ->
+                val nameColumn = cursor.getColumnIndex(
+                    android.provider.ContactsContract.Contacts.DISPLAY_NAME
+                )
+                if (nameColumn >= 0) {
+                    while (cursor.moveToNext() && hints.size < 300) {
+                        val name = cursor.getString(nameColumn)?.trim().orEmpty()
+                        if (name.length >= 2 && name.length <= 80 &&
+                            !hints.contains(name)) {
+                            hints.add(name)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Recognition must continue even if contacts are unavailable.
+        }
+        contactHintsCache = ArrayList(hints)
+        contactHintsAt = now
+        return hints
+    }
+
     private fun startGoogleSession() {
         if (destroyed || !googleActive) return
         if (ttsActive || processor.isSpeaking || busy) {
@@ -1374,10 +1417,36 @@ class AssistantService : Service() {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                // Hindi is the default, but API 34+ Google recognizers can
+                // switch between Hindi and English during the same utterance.
+                // This improves Hinglish/code-switched speech when the provider
+                // supports language switching and both language models exist.
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
                 putExtra("android.speech.extra.ADDITIONAL_LANGUAGES",
                     arrayOf("en-IN", "en-US"))
+
+                if (Build.VERSION.SDK_INT >= 34) {
+                    putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "balanced")
+                    putExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES",
+                        arrayOf("hi-IN", "en-IN", "en-US"))
+                    putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+                    putExtra("android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES",
+                        arrayOf("hi-IN", "en-IN", "en-US"))
+                }
+
+                // Give the speech provider the user's saved contact names as
+                // recognition hints. This can help with names such as Satish
+                // Verma, but is only a hint; final dialing still uses the
+                // existing exact-match/confirmation safety logic.
+                val contactHints = getContactRecognitionHints()
+                if (contactHints.isNotEmpty()) {
+                    putStringArrayListExtra(
+                        "android.speech.extra.BIASING_STRINGS",
+                        contactHints
+                    )
+                }
+
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
