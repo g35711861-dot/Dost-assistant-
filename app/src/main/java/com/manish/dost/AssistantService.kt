@@ -24,7 +24,11 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -65,6 +69,18 @@ import kotlin.math.sqrt
  * Vosk (WhatsApp vs YouTube). No key / offline / low-risk command ->
  * Vosk text is used directly. While JARVIS speaks, audio is discarded
  * (stream keeps running, mic indicator steady) so no self-echo.
+ *
+ * v5.6 HEARING ROOT FIX: Vosk small-model command text was the
+ * bottleneck ("कुछ बोलता हूँ कुछ समझता है"). Now Vosk grammar is
+ * only for wake word + चुप रहो interrupt, and Vosk free text is
+ * only wake+command detection / offline fallback. After wake, the
+ * mic is handed to Android's Google SpeechRecognizer online hi-IN
+ * (cloud ASR, free, no key) in auto-restarting sessions for the
+ * whole conversation. If Google fails (background/screen-off/
+ * network), hearing falls back to Vosk+Gemini and the reason is
+ * logged in Settings diagnostics. During TTS the mic returns to
+ * Vosk grammar so "चुप रहो" barge-in still works and JARVIS never
+ * hears itself through the cloud recognizer.
  */
 class AssistantService : Service() {
     private var model: Model? = null
@@ -102,6 +118,19 @@ class AssistantService : Service() {
     @Volatile private var micTestSumRms = 0.0
     @Volatile private var micTestChunks = 0
 
+    // ---- v5.6 Google online command hearing ----
+    private var googleRecognizer: SpeechRecognizer? = null
+    @Volatile private var googleActive = false // Google owns the mic
+    @Volatile private var googleSessionAt = 0L
+    @Volatile private var googleFailStreak = 0
+    @Volatile private var googleFallbackUntil = 0L
+    @Volatile private var googleBeepMuted = false
+    private val googleRestartCheck: Runnable = Runnable {
+        if (!destroyed && conversationMode && !busy && !ttsActive &&
+            !processor.isSpeaking && !processor.isAnswering)
+            maybeStartGoogle()
+    }
+
     private val watchdog: Runnable = object : Runnable {
         override fun run() {
             if (destroyed) return
@@ -131,6 +160,9 @@ class AssistantService : Service() {
             setStatus(if (conversationMode)
                 "🟢 अब बोलो, सुन रहा हूँ"
                 else "🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
+            // v5.6: conversation continues on Google online hearing;
+            // otherwise Vosk wake-wait owns the mic.
+            if (conversationMode) maybeStartGoogle() else ensureListening()
         }
     }
     private val speechWatchdog: Runnable = Runnable {
@@ -180,6 +212,13 @@ class AssistantService : Service() {
     }
 
     private fun onSpeechStart() {
+        // v5.6: while JARVIS speaks, mic returns to Vosk grammar so
+        // only चुप रहो/stop interrupts and the cloud recognizer can
+        // never hear JARVIS's own voice as a command.
+        handler.post {
+            if (googleActive) stopGoogle(restartVosk = true)
+            else ensureListening()
+        }
         overlay?.state = DostOverlay.State.SPEAKING
         setStatus("🟠 बोल रहा हूँ — चुप रहो बोलो तो रुकूँगा")
         ttsActive = true
@@ -352,6 +391,7 @@ class AssistantService : Service() {
         if (destroyed) return
         try { if (wakeLock?.isHeld != true) wakeLock?.acquire() } catch (e: Exception) {}
         overlay?.show()
+        if (googleActive) return // Google owns the mic right now
         if (modelEn == null) loadEnModel()
         if (model == null) loadModel()
         if ((model != null || modelEn != null) &&
@@ -388,6 +428,17 @@ class AssistantService : Service() {
                 startAudioStream(greet = false)
             }
         }
+        // v5.6: stuck Google session (no callback 25 s) -> restart it;
+        // live conversation without Google -> hand mic over again.
+        if (googleActive && googleSessionAt > 0 && now - googleSessionAt > 25000 &&
+            !ttsActive) {
+            lastGoogleError = "Google session अटका — फिर शुरू किया"
+            stopGoogle(restartVosk = false)
+            handler.postDelayed({ maybeStartGoogle() }, 600)
+        } else if (!googleActive && conversationMode && !busy && !ttsActive &&
+            !processor.isSpeaking && now <= conversationUntil) {
+            maybeStartGoogle()
+        }
         if (!wakeHintShown && audioThread?.isAlive == true &&
             streamStartedAt > 0 && now - streamStartedAt > 90000 &&
             wakeCount == 0 && lastPartialAt == 0L) {
@@ -409,6 +460,11 @@ class AssistantService : Service() {
             "\n🧠 Hindi model: ${if (modelReady) "तैयार ✅" else "तैयार नहीं ⏳"}" +
             " • English model: ${if (enModelReady) "तैयार ✅" else "तैयार नहीं ⏳"}" +
             "\n👂 आखिरी सुना: ${lastHeard.ifBlank { "अभी कुछ नहीं" }}" +
+            "\n🎧 सुनने वाला engine: $lastEngine" +
+            (if (lastAlternatives.isNotBlank())
+                "\n🔀 Google alternatives: $lastAlternatives" else "") +
+            (if (lastGoogleError.isNotBlank())
+                "\n⚠️ Google आखिरी error: $lastGoogleError" else "") +
             "\n🔔 Wake कितनी बार सुना: $wakeCount" +
             (if (lastError.isNotBlank()) "\n⚠️ आखिरी गलती: $lastError" else "") +
             (if (micError.isNotBlank() && micError != lastError)
@@ -425,6 +481,7 @@ class AssistantService : Service() {
             // respect listening_enabled=false, so it will not restart.
             setListeningEnabled(this, false)
             conversationMode = false; busy = false
+            stopGoogle(restartVosk = false)
             processor.stopSpeaking()
             streamGeneration++; audioThread?.interrupt(); audioThread = null
             overlay?.state = DostOverlay.State.OFF; overlay?.hide()
@@ -464,7 +521,11 @@ class AssistantService : Service() {
             val cmd = intent.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
             if (cmd.isNotBlank()) {
                 conversationMode = true
+                conversationUntil = System.currentTimeMillis() + 30000
+                lastEngine = "Tap/Type (app से)"
                 lastHeard = cmd; broadcastLevel()
+                handler.removeCallbacks(googleRestartCheck)
+                handler.postDelayed(googleRestartCheck, 1200)
                 val rest = afterWake(cmd)
                 handleCommandText(
                     if (rest != null && rest.length >= 3) rest
@@ -497,6 +558,7 @@ class AssistantService : Service() {
     override fun onDestroy() {
         isRunning = false
         destroyed = true
+        stopGoogle(restartVosk = false)
         handler.removeCallbacksAndMessages(null)
         audioThread?.interrupt(); audioThread = null
         try { model?.close() } catch (e: Exception) {}
@@ -565,6 +627,7 @@ class AssistantService : Service() {
      * - Auto-calibration of the noise floor in the first 2 seconds.
      */
     private fun startAudioStream(greet: Boolean) {
+        if (googleActive) return // mic handed to Google hearing
         if (model == null && modelEn == null) return
         if (audioThread?.isAlive == true) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
@@ -1140,17 +1203,305 @@ class AssistantService : Service() {
             overlap >= 2 && overlap.toDouble() / h.size >= 0.5
     }
 
-    /** Score a transcript: wake/app/command words win. */
+    /** v5.5 phonetic repair: Vosk small model mishears common Hindi
+     *  command words ("चालू करो" -> चालु/छालू/चालो). Map variants to
+     *  the real command word before routing, token by token. */
+    private fun normalizeHeard(text: String): String {
+        val variants = mapOf(
+            "चालु" to "चालू", "छालू" to "चालू", "चालो" to "चालू",
+            "चालूकरो" to "चालू करो", "चालुकरो" to "चालू करो",
+            "चलू" to "चालू", "चालूकर" to "चालू कर",
+            "बंदकरो" to "बंद करो", "बन्द" to "बंद",
+            "खोलदो" to "खोलो", "खोलकरो" to "खोलो", "खोल" to "खोलो",
+            "खोलोकरो" to "खोलो", "लगादो" to "लगाओ", "लगाव" to "लगाओ",
+            "बजादो" to "बजाओ", "बजाव" to "बजाओ", "सुनाव" to "सुनाओ",
+            "सुनादो" to "सुनाओ", "बताव" to "बताओ", "बतादो" to "बताओ",
+            "व्हाट्सएप" to "whatsapp", "वाट्सएप" to "whatsapp",
+            "व्हाट्सअप" to "whatsapp", "वॉट्सएप" to "whatsapp",
+            "वाट्सप" to "whatsapp", "वाट्सअप" to "whatsapp",
+            "यूट्यूब" to "youtube", "यूटूब" to "youtube",
+            "यूटयुब" to "youtube", "यू ट्यूब" to "youtube",
+            "फ्लैशलाइट" to "flashlight", "फ्लैश" to "flashlight",
+            "टार्च" to "टॉर्च", "अलारम" to "alarm", "अलार्म" to "alarm",
+            "काल करो" to "कॉल करो", "कोल करो" to "कॉल करो",
+            "कौल करो" to "कॉल करो", "फॉन करो" to "फोन करो",
+            "काल लगाओ" to "कॉल लगाओ", "कोल लगाओ" to "कॉल लगाओ")
+        var out = " " + text.lowercase(Locale.ROOT).trim() + " "
+        // Multi-word variants first, then single tokens.
+        for ((k, v) in variants.entries.sortedByDescending { it.key.length })
+            out = out.replace(" $k ", " $v ")
+        return out.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** Score a transcript: wake/app/command words win, garbage loses. */
     private fun scoreText(t: String): Int {
         if (t.isBlank()) return -1
-        val l = t.lowercase(Locale.ROOT)
+        val l = normalizeHeard(t)
         var sc = minOf(t.length, 40)
         if (afterWake(t) != null) sc += 60
-        if (listOf("whatsapp", "youtube", "व्हाट्सएप", "यूट्यूब", "flashlight",
-                "टॉर्च", "alarm", "अलार्म", "call", "कॉल", "खोलो", "open",
-                "बंद", "चालू", "खबर", "news", "गाना", "song", "search",
-                "खोजो", "बताओ", "कौन", "क्या").any { l.contains(it) }) sc += 30
+        val keywords = listOf("whatsapp", "youtube", "flashlight",
+            "टॉर्च", "alarm", "call", "कॉल", "खोलो", "open", "बंद",
+            "चालू", "लगाओ", "बजाओ", "सुनाओ", "बताओ", "खबर", "news",
+            "गाना", "song", "search", "खोजो", "कौन", "क्या", "कैसे",
+            "कब", "कहाँ", "कितना", "प्रधानमंत्री", "मुख्यमंत्री",
+            "मौसम", "समय", "तारीख", "धन्यवाद", "कैसे हो")
+        sc += keywords.count { l.contains(it) } * 25
+        // Devanagari text from Hindi recognizer is usually the real
+        // Hindi command; random Latin fragments score lower.
+        if (t.any { it in '\u0900'..'\u097F' }) sc += 15
+        if (l.contains("[unk]")) sc -= 40
+        val tokens = l.split(" ").filter { it.isNotBlank() }
+        if (tokens.isNotEmpty() && tokens.distinct().size == 1 &&
+            tokens.size > 2) sc -= 30 // repeated garbage word
         return sc
+    }
+
+    /** v5.5 low-confidence guard: if nothing recognizable was heard,
+     *  ask one short Hindi retry instead of executing a wrong command
+     *  or answering gibberish. Questions/study topics always pass. */
+    private fun isRecognizable(command: String): Boolean {
+        val t = normalizeHeard(command)
+        if (t.length < 3) return false
+        if (isClearCommand(t) || isInterrupt(t) || isStopListening(t))
+            return true
+        val known = listOf("कौन", "क्या", "कब", "कहाँ", "कहां", "कैसे",
+            "क्यों", "कितना", "कितने", "बताओ", "सुनाओ", "खोलो", "चालू",
+            "बंद", "लगाओ", "बजाओ", "चलाओ", "कॉल", "call", "alarm",
+            "whatsapp", "youtube", "flashlight", "टॉर्च", "गाना",
+            "खबर", "मौसम", "समय", "तारीख", "धन्यवाद", "नमस्ते",
+            "हैलो", "hello", "hi", "कैसे हो", "नाम", "मदद", "help",
+            "search", "खोजो", "english", "अंग्रेजी", "अंग्रेज़ी",
+            "नियम", "सूत्र", "परिभाषा", "समझाओ", "प्रधानमंत्री",
+            "मुख्यमंत्री", "राष्ट्रपति", "राजधानी", "into", "गुणा",
+            "जोड़", "घटा", "भाग", "back", "बैक", "home", "होम",
+            "lock", "लॉक", "camera", "कैमरा", "photo", "फोटो",
+            "volume", "आवाज़", "आवाज", "brightness", "रोशनी",
+            "battery", "बैटरी", "joke", "चुटकुला", "sms", "message",
+            "मैसेज", "note", "नोट", "कहानी", "story", "timer",
+            "टाइमर", "reminder", "याद", "सो जाओ", "शुभ", "bye",
+            "अलविदा", "facebook", "instagram", "google", "map",
+            "रास्ता", "wifi", "bluetooth", "notification", "नोटिफिकेशन")
+        if (known.any { t.contains(it) }) return true
+        // Fuzzy: any token within edit-distance 1 of a command verb.
+        val verbs = listOf("चालू", "बंद", "खोलो", "लगाओ", "बजाओ",
+            "सुनाओ", "बताओ", "चलाओ", "कॉल", "खोजो")
+        val tokens = t.split(" ").filter { it.length >= 3 }
+        return tokens.any { tok -> verbs.any { v ->
+            tok == v || editDistance(tok, v) <= 1 } }
+    }
+
+    // ================= v5.6 Google online command hearing =================
+    // After wake, command hearing is Android's Google SpeechRecognizer
+    // online hi-IN (cloud ASR — the accuracy Manish hears from Muse),
+    // free with no key. Vosk grammar keeps wake + चुप रहो interrupt;
+    // Vosk free text is only wake+command detection and the fallback
+    // when Google cannot run (background/screen-off/network). The mic
+    // is handed over: Vosk AudioRecord stops before Google starts.
+
+    private fun stopVoskStream() {
+        streamGeneration++
+        audioThread?.interrupt(); audioThread = null
+    }
+
+    private fun muteGoogleBeep(mute: Boolean) {
+        if (mute == googleBeepMuted) return
+        googleBeepMuted = mute
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            am?.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                if (mute) AudioManager.ADJUST_MUTE
+                else AudioManager.ADJUST_UNMUTE, 0)
+        } catch (e: Exception) {}
+    }
+
+    /** Start Google hearing if conversation is live and nothing else
+     *  owns the mic. Safe to call repeatedly. */
+    private fun maybeStartGoogle() {
+        if (destroyed || googleActive || !conversationMode || busy ||
+            ttsActive || processor.isSpeaking || processor.isAnswering) return
+        if (System.currentTimeMillis() < googleFallbackUntil) {
+            ensureListening(); return // Vosk fallback window
+        }
+        if (System.currentTimeMillis() > conversationUntil + 5000) {
+            conversationMode = false; ensureListening(); return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED) return
+        val available = try { SpeechRecognizer.isRecognitionAvailable(this) }
+            catch (e: Exception) { false }
+        if (!available) {
+            googleFallback("Phone में Google voice recognition नहीं है", 10 * 60_000L)
+            return
+        }
+        googleActive = true
+        stopVoskStream() // hand the mic to Google
+        overlay?.state = DostOverlay.State.LISTENING
+        setStatus("🟢 अब बोलो, सुन रहा हूँ")
+        // Let AudioRecord release before Google opens the mic.
+        handler.postDelayed({ if (googleActive && !destroyed) startGoogleSession() }, 500)
+    }
+
+    private fun startGoogleSession() {
+        if (destroyed || !googleActive) return
+        if (ttsActive || processor.isSpeaking || busy) {
+            googleActive = false; ensureListening(); return
+        }
+        try {
+            if (googleRecognizer == null) {
+                googleRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                googleRecognizer?.setRecognitionListener(googleListener)
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
+                putExtra("android.speech.extra.ADDITIONAL_LANGUAGES",
+                    arrayOf("en-IN", "en-US"))
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            }
+            muteGoogleBeep(true)
+            googleSessionAt = System.currentTimeMillis()
+            googleRecognizer?.startListening(intent)
+            recognizerState = "🎧 Google online सुन रहा है (hi-IN)"
+        } catch (e: Exception) {
+            googleFallback("Google सुनना शुरू नहीं हुआ: ${e.message}", 60_000L)
+        }
+    }
+
+    private fun stopGoogle(restartVosk: Boolean) {
+        googleActive = false
+        handler.removeCallbacks(googleRestartCheck)
+        try { googleRecognizer?.cancel() } catch (e: Exception) {}
+        try { googleRecognizer?.destroy() } catch (e: Exception) {}
+        googleRecognizer = null
+        muteGoogleBeep(false)
+        if (restartVosk && !destroyed)
+            handler.postDelayed({ ensureListening() }, 400)
+    }
+
+    /** Google cannot hear right now: Vosk (+Gemini if key) takes over
+     *  and the reason is logged for Settings diagnostics. */
+    private fun googleFallback(reason: String, forMs: Long) {
+        lastGoogleError = reason; lastError = reason
+        googleFallbackUntil = System.currentTimeMillis() + forMs
+        googleFailStreak = 0
+        recognizerState = "⚠️ Google सुनना रुका: $reason — offline सुन रहा हूँ"
+        stopGoogle(restartVosk = true)
+        updateDiag(); broadcastLevel()
+    }
+
+    private fun endConversationToVosk() {
+        conversationMode = false
+        stopGoogle(restartVosk = true)
+        overlay?.state = DostOverlay.State.CALM
+        setStatus("🔵 Hey Jarvis बोलो — मैं code word का इंतज़ार कर रहा हूँ")
+    }
+
+    private val googleListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            handler.postDelayed({ muteGoogleBeep(false) }, 300)
+            overlay?.state = DostOverlay.State.LISTENING
+        }
+        override fun onBeginningOfSpeech() {
+            googleFailStreak = 0
+            conversationUntil = System.currentTimeMillis() + 30000
+            overlay?.state = DostOverlay.State.LISTENING
+        }
+        override fun onRmsChanged(rmsdB: Float) {
+            micLevel = ((rmsdB + 2f) * 8f).toInt().coerceIn(0, 100)
+        }
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() { muteGoogleBeep(false) }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val texts = partialResults?.getStringArrayList(
+                SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+            val best = texts.filter { it.isNotBlank() && !isEchoStrong(it) }
+                .maxByOrNull { scoreText(it) } ?: return
+            if (best != lastHeard) { lastHeard = best; broadcastLevel() }
+        }
+
+        override fun onResults(results: Bundle?) {
+            muteGoogleBeep(false)
+            if (destroyed) return
+            val texts = results?.getStringArrayList(
+                SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+            val conf = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
+            // Score ALL alternatives: confidence + command keywords.
+            val ranked = texts.mapIndexed { i, txt ->
+                txt.trim() to (scoreText(txt) +
+                    ((conf?.getOrNull(i) ?: 0f) * 40).toInt() - i * 2)
+            }.filter { it.first.isNotBlank() && !isEchoStrong(it.first) }
+                .sortedByDescending { it.second }
+            lastAlternatives = ranked.take(3).joinToString(" | ") { it.first }
+            val best = ranked.firstOrNull()?.first.orEmpty()
+            googleActive = false // session done; mic free again
+            if (best.isBlank()) {
+                handler.postDelayed({ maybeStartGoogle() }, 350); return
+            }
+            googleFailStreak = 0
+            lastEngine = "Google online (hi-IN)"
+            lastHeard = best; broadcastLevel()
+            conversationMode = true
+            conversationUntil = System.currentTimeMillis() + 30000
+            val text = normalizeHeard(best)
+            val rest = afterWake(text)
+            when {
+                rest != null && rest.length < 3 -> wakeSignal(greet = true)
+                rest != null -> executeCommand(rest, best)
+                else -> executeCommand(text, best)
+            }
+            // Silent actions (no TTS) still continue the conversation
+            // on Google; spoken replies restart it via resumeRunnable.
+            handler.removeCallbacks(googleRestartCheck)
+            handler.postDelayed(googleRestartCheck, 1000)
+        }
+
+        override fun onError(error: Int) {
+            muteGoogleBeep(false)
+            if (destroyed) return
+            val now = System.currentTimeMillis()
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    // Silence: quiet restart while conversation lives.
+                    lastGoogleError = "Google: आवाज़ नहीं आई (error $error)"
+                    googleFailStreak++
+                    if (!conversationMode || now > conversationUntil ||
+                        googleFailStreak >= 8) endConversationToVosk()
+                    else handler.postDelayed({
+                        if (googleActive) startGoogleSession()
+                        else maybeStartGoogle()
+                    }, 400)
+                }
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    lastGoogleError = "Google recognizer busy (error $error)"
+                    googleFailStreak++
+                    if (googleFailStreak >= 3)
+                        googleFallback(lastGoogleError, 30_000L)
+                    else handler.postDelayed({
+                        if (googleActive) startGoogleSession()
+                        else maybeStartGoogle()
+                    }, 900)
+                }
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER -> googleFallback(
+                    "Internet/Google server नहीं मिला (error $error)", 45_000L)
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+                SpeechRecognizer.ERROR_CLIENT,
+                SpeechRecognizer.ERROR_AUDIO -> googleFallback(
+                    "Background/screen-off में Google mic नहीं मिला (error $error)",
+                    90_000L)
+                else -> googleFallback("Google error $error", 60_000L)
+            }
+            updateDiag()
+        }
     }
 
     /** Barge-in: stop reply NOW, then quiet (interrupt word) or take
@@ -1177,7 +1528,8 @@ class AssistantService : Service() {
     }
 
     /** One finished utterance from the continuous stream. */
-    private fun onUtterance(text: String, audio: ByteArray) {
+    private fun onUtterance(rawText: String, audio: ByteArray) {
+        val text = normalizeHeard(rawText)
         if (destroyed || ttsActive || processor.isSpeaking || busy) return
         if (isEchoStrong(text)) return // own voice never becomes a command
         val now = System.currentTimeMillis()
@@ -1218,25 +1570,31 @@ class AssistantService : Service() {
     private fun handleCommandText(command: String, heard: String,
                                   audio: ByteArray, wakeInAudio: Boolean) {
         val key = geminiKey()
-        if (key == null || audio.size < 16000 || isLowRiskExact(command) ||
-            isStopListening(command)) {
+        // v5.5: Gemini transcription preferred for command accuracy
+        // whenever a key is saved; scored against Vosk below so a bad
+        // transcription can never replace a clear Vosk command.
+        if (key == null || audio.size < 16000 ||
+            isStopListening(command) || isInterrupt(command)) {
+            if (audio.isNotEmpty()) lastEngine = "Vosk offline (fallback)"
             executeCommand(command, heard)
             return
         }
         busy = true
-        setStatus("👂 सुना, समझ रहा हूँ…")
+        setStatus("👂 सुना")
         Thread {
             val transcript = try { geminiTranscribe(key, audio) }
                 catch (t: Throwable) { null }
             handler.post {
                 busy = false
                 if (destroyed) return@post
-                val clean = transcript?.trim().orEmpty()
-                if (clean.length >= 2) {
+                val clean = normalizeHeard(transcript?.trim().orEmpty())
+                if (clean.length >= 2 &&
+                    scoreText(clean) >= scoreText(command) - 10) {
+                    lastEngine = "Gemini (audio transcription)"
                     val rest = afterWake(clean)
                     executeCommand(
                         if (rest != null && rest.length >= 3) rest
-                        else clean.lowercase(Locale.ROOT), clean)
+                        else clean, clean)
                 } else executeCommand(command, heard)
             }
         }.start()
@@ -1299,7 +1657,7 @@ class AssistantService : Service() {
     }
 
     private fun executeCommand(rawCommand: String, heardFull: String) {
-        val command = stripWake(rawCommand)
+        val command = normalizeHeard(stripWake(rawCommand))
         if (isInterrupt(command)) {
             // Voice stop: silence + quiet pause; wake word resumes.
             processor.stopSpeaking(); busy = false; conversationMode = false
@@ -1314,6 +1672,18 @@ class AssistantService : Service() {
         if (isStopListening(command)) {
             conversationMode = false
             processor.speak("ठीक है दोस्त, शांत हो रहा हूँ। Hey Jarvis बोलोगे तो जाग जाऊँगा")
+            return
+        }
+        if (!isRecognizable(command)) {
+            // Low confidence: show what was heard, one short retry,
+            // never execute a guessed/wrong command.
+            conversationMode = true
+            conversationUntil = System.currentTimeMillis() + 20000
+            overlay?.state = DostOverlay.State.LISTENING
+            lastHeard = heardFull; broadcastLevel()
+            setStatus("🟢 सुना: “$heardFull” — समझ नहीं आया, फिर से बोलो")
+            processor.speak("समझ नहीं आया दोस्त, फिर से बोलो")
+            busy = false
             return
         }
         conversationMode = true
@@ -1376,7 +1746,8 @@ class AssistantService : Service() {
                 has("भारत", "झारखंड", "गिरिडीह", "दिल्ली", "रांची", "india"))
         val alarm = has("alarm", "अलार्म", "timer", "टाइमर", "reminder") &&
             has("लगाओ", "set", "हटा", "बंद", "चालू", "मिनट", "बजे")
-        val call = has("कॉल करो", "call करो", "फोन लगाओ", "कॉल लगाओ", "phone लगाओ")
+        val call = has("कॉल करो", "call करो", "फोन लगाओ", "कॉल लगाओ", "phone लगाओ",
+            "काल करो", "कोल करो", "कौल करो", "फोन करो", "के पास कॉल", "को कॉल")
         val search = has("search करो", "खोजो", "google पर", "गूगल पर")
         val help = has("क्या क्या कर सकते", "क्या-क्या कर सकते", "क्या कर सकते हो")
         val timeDate = has("कितने बजे", "समय क्या", "तारीख क्या", "आज कौन सा दिन")
@@ -1467,6 +1838,10 @@ class AssistantService : Service() {
         @Volatile var lastError: String = ""
         @Volatile var wakeCount: Int = 0
         @Volatile var diagLine: String = "तैयार हो रहा है"
+        // v5.6 hearing diagnostics for Settings.
+        @Volatile var lastEngine: String = "अभी कोई command नहीं"
+        @Volatile var lastAlternatives: String = ""
+        @Volatile var lastGoogleError: String = ""
         const val EXTRA_CONTINUOUS = "continuous"
         @Volatile var isRunning: Boolean = false
         @Volatile var lastStatus: String =

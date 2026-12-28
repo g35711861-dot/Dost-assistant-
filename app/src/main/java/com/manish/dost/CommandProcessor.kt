@@ -77,13 +77,13 @@ class CommandProcessor(private val context: Context) {
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
+                // v5.5: primary language Hindi ONLY. Never fall back to
+                // an English TTS language/voice based on input language.
                 val hindi = Locale("hi", "IN")
                 val result = tts?.setLanguage(hindi)
-                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    val enIn = tts?.setLanguage(Locale("en", "IN"))
-                    if (enIn == TextToSpeech.LANG_MISSING_DATA || enIn == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts?.language = Locale.ENGLISH
-                    }
+                if (result == TextToSpeech.LANG_MISSING_DATA ||
+                    result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    lastReplyText = "⚠️ Hindi आवाज़ phone में नहीं है — Settings में Google TTS Hindi voice download करो"
                 }
                 // Cheerful friendly dost voice (v3.3): Manish said the old
                 // voice sounded sad/crying. Pick the best Hindi voice the
@@ -203,7 +203,7 @@ class CommandProcessor(private val context: Context) {
     /** Voice picker (v5.0): Hindi voices on this phone, best first. */
     fun hindiVoiceNames(): List<String> = try {
         (tts?.voices?.filter {
-            (it.locale?.language == "hi" || it.locale?.language == "en") &&
+            it.locale?.language == "hi" &&
             !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
         } ?: emptyList())
             .sortedWith(compareByDescending<android.speech.tts.Voice> {
@@ -271,6 +271,21 @@ class CommandProcessor(private val context: Context) {
         enqueueSpeech(text)
     }
 
+    /** v5.5: English ONLY for an explicitly requested English turn.
+     *  Still spoken by the Hindi voice; next reply is Hindi again. */
+    fun speakEnglish(text: String) = speak(text)
+
+    private fun hasDevanagari(t: String) = t.any { it in '\u0900'..'\u097F' }
+
+    /** Translate a non-Hindi web answer to Hindi before speaking it.
+     *  English snippets must never be spoken as the reply. */
+    private fun ensureHindi(answer: String?): String? {
+        if (answer.isNullOrBlank()) return null
+        if (hasDevanagari(answer)) return answer
+        return translateOnline(answer.take(450), "en", "hi")
+            ?.takeIf { hasDevanagari(it) }
+    }
+
     /**
      * True if [heard] looks like दोस्त's own recent speech picked up by the mic.
      * Only applied by the service during speech / right after it ends, so a
@@ -323,6 +338,69 @@ class CommandProcessor(private val context: Context) {
             cmd = cmd.replace(w, " ")
         cmd = cmd.replace(Regex("\\s+"), " ").trim()
         cmd = normalizeLocal(cmd)
+
+        // v5.6: answer to a pending contact choice/confirmation
+        // ("पहला" / "हाँ" / पूरा नाम / "नहीं") comes first.
+        if (pendingChoices != null && handleContactChoice(cmd)) return true
+
+        // v5.6 CALL PRIORITY (Manish 28 Dec: "Sikandar Adav के पास
+        // कॉल करो" पर app खबर सुनाने लगा). A clear call phrase routes
+        // to call FIRST — before help/brain/search/question/news —
+        // and NEVER falls through: contact not found = spoken Hindi
+        // reason, not news/Q&A. Only a real question form
+        // ("प्रधानमंत्री कौन है") is excluded.
+        if (hasStrongCallPhrase(cmd) && !isQuestionForm(cmd)) {
+            val name = extractCallName(cmd)
+            when {
+                name.isNotBlank() && name.split(" ").any { it.length >= 2 } ->
+                    callContact(name, cmd)
+                else -> {
+                    val spotted = spotContactName(cmd)
+                    if (spotted != null) callContact(spotted, cmd)
+                    else { awaitingReply = true
+                        speak("किसे call करूँ दोस्त, नाम बोलो") }
+                }
+            }
+            return true
+        }
+
+        // v5.5 language rule: reply Hindi ALWAYS (even if he speaks
+        // English/Hinglish). English only for this one turn when he
+        // explicitly asks "इसका English करके बताओ" / "English में बताओ".
+        val wantsEnglish = containsAny(cmd, "english करके", "english में बताओ",
+            "english में बोलो", "english में जवाब", "अंग्रेजी में बताओ",
+            "अंग्रेज़ी में बताओ", "अंग्रेजी करके", "अंग्रेज़ी करके",
+            "answer in english", "reply in english", "in english please")
+        if (wantsEnglish && !containsAny(cmd, "क्या कहते हैं")) {
+            var rest = cmd
+            for (p in listOf("इसका english करके बताओ", "इसको english करके बताओ",
+                    "english करके बताओ", "english में बताओ", "english में बोलो",
+                    "english में जवाब दो", "english में जवाब", "अंग्रेजी में बताओ",
+                    "अंग्रेज़ी में बताओ", "अंग्रेजी करके बताओ", "अंग्रेज़ी करके बताओ",
+                    "answer in english", "reply in english", "in english please",
+                    "english करके", "अंग्रेजी करके", "अंग्रेज़ी करके"))
+                rest = rest.replace(p, " ")
+            rest = rest.replace(Regex("\\s+"), " ").trim()
+                .trim(' ', ',', '।', '?')
+            if (rest.isBlank() || rest in setOf("इसका", "इसको", "इसे", "ये", "यह",
+                    "उसका", "उसे", "इस", "जवाब", "बताओ")) {
+                // Translate the previous reply, this turn only.
+                val prev = lastReplyText
+                if (prev.isBlank()) speak("पहले कुछ पूछो दोस्त, फिर English करके बताऊँगी")
+                else if (!hasDevanagari(prev)) speakEnglish(prev)
+                else {
+                    isAnswering = true; answeringSince = System.currentTimeMillis()
+                    Thread {
+                        val tr = try { translateOnline(prev.take(450), "hi", "en") }
+                            catch (t: Throwable) { null }
+                        isAnswering = false; answeringSince = 0L
+                        if (tr != null) speakEnglish(tr)
+                        else speak("दोस्त, English अनुवाद अभी नहीं हो पाया")
+                    }.start()
+                }
+            } else answerQuestion(rest, english = true)
+            return true
+        }
 
         if (pendingSms != null && containsAny(cmd, "हाँ भेज", "हां भेज", "yes")) {
             sendSms(cmd); return true
@@ -484,11 +562,18 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "मौसम", "weather", "बारिश होगी", "तापमान", "mausam", "barish", "temperature") -> {
                 speakWeather(cmd); true
             }
-            containsAny(cmd, "क्रिकेट", "cricket", "खेल", "sports", "मैच", "match", "score", "स्कोर") -> {
+            // v5.6 NEWS GATE: headlines only on explicit news/score/
+            // price words. A misheard command mentioning खेल/सोना
+            // must never default to news.
+            containsAny(cmd, "क्रिकेट", "cricket", "खेल", "sports", "मैच", "match") &&
+                containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज",
+                    "score", "स्कोर", "हाल", "जीता", "हारा") -> {
                 speakNews("क्रिकेट खेल खबर"); true
             }
             containsAny(cmd, "शेयर", "sensex", "nifty", "सेंसेक्स", "निफ्टी",
-                "सोना", "चांदी", "पेट्रोल", "डीज़ल", "बाज़ार भाव", "बाजार भाव") -> {
+                "सोना", "चांदी", "पेट्रोल", "डीज़ल", "बाज़ार", "बाजार") &&
+                containsAny(cmd, "खबर", "समाचार", "news", "न्यूज़", "न्यूज",
+                    "भाव", "price", "रेट", "rate", "कितना", "कितने") -> {
                 speakNews(extractObject(cmd) + " भाव खबर"); true
             }
             containsAny(cmd, "उदास", "मन नहीं लग", "अकेला", "थक गया", "परेशान") -> {
@@ -518,9 +603,20 @@ class CommandProcessor(private val context: Context) {
             containsAny(cmd, "translate", "अनुवाद", "अंग्रेजी में", "अंग्रेज़ी में", "english में") -> {
                 val q = extractName(cmd, listOf("translate करो", "translate", "अनुवाद करो", "अनुवाद",
                     "अंग्रेजी में", "अंग्रेज़ी में", "english में", "क्या कहते हैं", "बताओ"))
-                if (q.isBlank()) speak("क्या translate करूँ, बोलो")
-                else openUrl("https://translate.google.com/?sl=auto&tl=en&text=" + Uri.encode(q),
-                    "$q का अनुवाद खोल रहा हूँ"); true
+                if (q.isBlank()) speak("क्या English करके बताऊँ, बोलो दोस्त")
+                else {
+                    isAnswering = true; answeringSince = System.currentTimeMillis()
+                    Thread {
+                        val tr = try {
+                            translateOnline(q, if (hasDevanagari(q)) "hi" else "en",
+                                if (hasDevanagari(q)) "en" else "hi")
+                        } catch (t: Throwable) { null }
+                        isAnswering = false; answeringSince = 0L
+                        if (tr != null) {
+                            if (hasDevanagari(q)) speakEnglish(tr) else speak(tr)
+                        } else speak("दोस्त, अनुवाद अभी नहीं हो पाया")
+                    }.start()
+                }; true
             }
             containsAny(cmd, "youtube", "यूट्यूब", "you tube") -> {
                 val q = extractObject(cmd)
@@ -594,6 +690,34 @@ class CommandProcessor(private val context: Context) {
             "फ़ोन करो", "phone lagao", "phone laga", "phone karo", "phone kar",
             "डायल करो", "dial karo")
     }
+
+    /** v5.6 strong call phrase: call word (incl. common mishears
+     *  काल/कोल/कौल/फॉन) paired with करो/कर/लगाओ or के पास/को.
+     *  "प्रधानमंत्री कौन है" has no such pairing, so it can never
+     *  become a call; "Sikandar Adav के पास कॉल करो" always does. */
+    private fun hasStrongCallPhrase(cmd: String): Boolean {
+        val tokens = cmd.split(" ").filter { it.isNotBlank() }
+        val callWords = setOf("कॉल", "call", "काल", "कोल", "कौल",
+            "फोन", "फ़ोन", "phone", "फॉन", "डायल", "dial")
+        val verbs = setOf("करो", "कर", "करदो", "लगाओ", "लगा", "लगादो",
+            "karo", "kar", "lagao", "laga")
+        for (i in tokens.indices) {
+            if (tokens[i] !in callWords) continue
+            val prev = tokens.getOrNull(i - 1)
+            val next = tokens.getOrNull(i + 1)
+            if (next in verbs) return true
+            if (prev == "पास" || prev == "को" || prev == "ko") return true
+            if (i == 0 && tokens.size >= 2) return true // "call Satish"
+        }
+        return hasExplicitCall(cmd)
+    }
+
+    /** Real question form — never a call even with a call-like word. */
+    private fun isQuestionForm(cmd: String): Boolean =
+        containsAny(cmd, "कौन है", "कौन हैं", "क्या है", "कब है",
+            "कहाँ है", "कहां है", "कैसे है", "क्यों है", "who is",
+            "what is") || containsAny(cmd, "प्रधानमंत्री", "मुख्यमंत्री",
+            "राष्ट्रपति", "prime minister", "chief minister", "president")
 
     /** Question words / GK topics. Checked BEFORE contact matching. */
     private fun isQuestion(cmd: String): Boolean {
@@ -674,7 +798,6 @@ class CommandProcessor(private val context: Context) {
         if (place.isBlank() || containsAny(place, "गिरिडीह", "giridih"))
             place = "Giridih"
         isAnswering = true; answeringSince = System.currentTimeMillis()
-        speak("हाँ @NAME@, $place का मौसम देखती हूँ")
         Thread {
             var answer: String? = null
             try {
@@ -717,7 +840,7 @@ class CommandProcessor(private val context: Context) {
                             (if (maxT != null && minT != null)
                                 " आज ज़्यादा से ज़्यादा $maxT और कम से कम $minT डिग्री रहेगा।"
                              else "") +
-                            (if (rain != null) " बारिश का chance $rain percent है।" else "")
+                            (if (rain != null) " बारिश की संभावना $rain प्रतिशत है।" else "")
                     }
                 }
             } catch (t: Throwable) { answer = null }
@@ -744,7 +867,6 @@ class CommandProcessor(private val context: Context) {
             }
         }
         isAnswering = true; answeringSince = System.currentTimeMillis()
-        speak("हाँ @NAME@, एक मिनट, $label की खबरें लाती हूँ!")
         Thread {
             var headlines: List<String> = emptyList()
             try {
@@ -819,15 +941,25 @@ class CommandProcessor(private val context: Context) {
         "गुरुत्वाकर्षण", "विद्युत", "चुंबक", "अम्ल", "क्षार", "तत्व",
         "यौगिक", "विकासवाद", "संविधान", "मौलिक अधिकार")
 
-    private fun answerQuestion(cmd: String) {
+    private fun answerQuestion(cmd: String, english: Boolean = false) {
         val q = cmd.trim()
         if (q.length < 3) { speak("समझ नहीं आया दोस्त, फिर से बोलो"); return }
-        offlineAnswer(q)?.let { speak(it); return }
-        studyAnswer(q)?.let { speak(it); return }
+        val local = offlineAnswer(q) ?: studyAnswer(q)
+        if (local != null) {
+            if (!english) { speak(local); return }
+            isAnswering = true; answeringSince = System.currentTimeMillis()
+            Thread {
+                val tr = try { translateOnline(local, "hi", "en") }
+                    catch (t: Throwable) { null }
+                isAnswering = false; answeringSince = 0L
+                if (tr != null) speakEnglish(tr) else speak(local)
+            }.start()
+            return
+        }
         val study = isStudyTopic(q) || containsAny(q, "क्यों होता", "कैसे होता",
             "कैसे काम करता", "फर्क", "अंतर")
         isAnswering = true; answeringSince = System.currentTimeMillis()
-        speak("हाँ @NAME@, एक मिनट, अभी बताती हूँ!")
+        // No wait/processing phrase: answer directly when ready.
         Thread {
             var answer: String? = null
             try {
@@ -837,19 +969,28 @@ class CommandProcessor(private val context: Context) {
                 val topic = cleanQuestion(q)
                 val sentences = if (study) 5 else 2
                 val maxChars = if (study) 650 else 240
-                answer = geminiAnswer(q, study)
-                    ?: wikiAnswer("hi", topic, sentences, maxChars)
-                    ?: wikiAnswer("hi", q, sentences, maxChars)
-                    ?: duckAnswer(q, maxChars)
-                    ?: duckLiteAnswer(q, maxChars)
-                    ?: wikiAnswer("en", topic, sentences, maxChars)
-                    ?: googleSnippet(q)
-                    ?: wikiAnswer("hi", topic, sentences, maxChars)
+                answer = if (english) {
+                    geminiAnswer(q, study, english = true)
+                        ?: wikiAnswer("en", topic, sentences, maxChars)
+                        ?: duckAnswer(q, maxChars)
+                } else {
+                    // Hindi reply only: English web text is translated
+                    // to Hindi first, never spoken in English.
+                    geminiAnswer(q, study)
+                        ?: wikiAnswer("hi", topic, sentences, maxChars)
+                        ?: wikiAnswer("hi", q, sentences, maxChars)
+                        ?: ensureHindi(duckAnswer(q, maxChars))
+                        ?: ensureHindi(duckLiteAnswer(q, maxChars))
+                        ?: ensureHindi(wikiAnswer("en", topic, sentences, maxChars))
+                        ?: ensureHindi(googleSnippet(q))
+                }
             } catch (t: Throwable) { answer = null }
             finally { isAnswering = false; answeringSince = 0L }
             // ALWAYS speak something — never silence, never a bare
             // "समझ नहीं आया" for a real question.
-            if (answer != null) speak(answer)
+            if (answer != null) {
+                if (english) speakEnglish(answer) else speak(answer)
+            }
             else if (!hasInternet())
                 speak("दोस्त, phone में internet नहीं चल रहा, इसलिए जवाब नहीं ला पाई")
             else {
@@ -1052,7 +1193,6 @@ class CommandProcessor(private val context: Context) {
      *  approval before anything sensitive (submit/payment/OTP). */
     private fun planTask(cmd: String) {
         isAnswering = true; answeringSince = System.currentTimeMillis()
-        speak("हाँ @NAME@, इसका plan बनाती हूँ, एक मिनट!")
         Thread {
             var plan: String? = null
             try {
@@ -1069,16 +1209,27 @@ class CommandProcessor(private val context: Context) {
         }.start()
     }
 
-    private fun geminiAnswer(question: String, study: Boolean): String? {
+    private fun geminiAnswer(question: String, study: Boolean, english: Boolean = false): String? {
         val key = geminiKey() ?: return null
         if (!hasInternet()) return null
         val name = savedName() ?: "दोस्त"
-        val system = "तुम दोस्त हो, $name की प्यारी personal AI assistant। " +
-            "हमेशा आसान Hindi में, दोस्त की तरह बोलो। जवाब बोलकर सुनाया जाएगा, " +
-            "इसलिए markdown, bullet, emoji मत लिखो। " +
+        val system = if (english) {
+            "You are Dost, $name's friendly personal AI assistant. " +
+            "The user explicitly asked for English this turn only, so reply " +
+            "in simple English. No markdown, bullets or emoji. " +
+            (if (study) "Explain in 4-6 sentences. " else "Answer in 2-3 short sentences. ") +
+            "Never say wait/one minute. If unsure, say so honestly."
+        } else {
+            "तुम दोस्त हो, $name की प्यारी personal AI assistant। " +
+            "प्राथमिक भाषा सिर्फ़ हिंदी है। सवाल Hindi, English या Hinglish " +
+            "किसी में भी हो, जवाब हमेशा आसान हिंदी (देवनागरी) में ही दो। " +
+            "पूरा जवाब English में कभी मत दो; सिर्फ़ app/नाम जैसे शब्द English रह सकते हैं। " +
+            "'एक मिनट रुको' या इंतज़ार वाली बात कभी मत कहो, सीधा जवाब दो। " +
+            "जवाब बोलकर सुनाया जाएगा, इसलिए markdown, bullet, emoji मत लिखो। " +
             (if (study) "पढ़ाई का सवाल है, आसान भाषा में समझाकर 4-6 वाक्यों में जवाब दो। "
              else "2-3 छोटे वाक्यों में सीधा जवाब दो। ") +
             "पता न हो तो साफ़ कहो, झूठ मत बनाओ।"
+        }
         val contents = JSONArray()
         synchronized(aiHistory) {
             for ((role, text) in aiHistory.takeLast(6)) {
@@ -1112,7 +1263,13 @@ class CommandProcessor(private val context: Context) {
                         aiHistory.add("model" to clean)
                         while (aiHistory.size > 12) aiHistory.removeAt(0)
                     }
-                    return clean.take(900)
+                    val capped = clean.take(900)
+                    // Enforce language of this turn.
+                    return if (english) {
+                        if (hasDevanagari(capped))
+                            translateOnline(capped.take(450), "hi", "en") ?: capped
+                        else capped
+                    } else ensureHindi(capped)
                 }
             } catch (e: Exception) {}
         }
@@ -1423,8 +1580,10 @@ class CommandProcessor(private val context: Context) {
 
     private fun callContact(name: String, heard: String) {
         // v3.9: famous names / GK topics are never treated as contacts.
+        // v5.6: explicit call intent still never becomes news/Q&A —
+        // speak the reason instead.
         if (isFamousName(name) || isFamousName(heard)) {
-            answerQuestion(heard); return
+            speak("दोस्त, contacts में $name नाम नहीं मिला"); return
         }
         if (name.isBlank()) {
             awaitingReply = true
@@ -1436,27 +1595,133 @@ class CommandProcessor(private val context: Context) {
         }
         val matches = findContacts(name)
         when {
-            matches.isEmpty() ->
-                speak("दोस्त, contacts में $name नाम नहीं मिला")
-            matches.size > 1 && matches[0].third - matches[1].third < 15 -> {
-                // Question flow: wait for Manish's answer AFTER speech+cooldown,
-                // never treat दोस्त's own question as the answer (v3.2).
-                awaitingReply = true
-                speak("${matches[0].first} और ${matches[1].first}, किसे call करूँ?")
+            matches.isEmpty() -> {
+                // v5.6 misheard name ("Tikandal"): suggest similar
+                // contacts and wait for choice — never fail silently,
+                // never dial the guess, never go to news.
+                val suggestions = findContacts(name, relaxed = true).take(4)
+                if (suggestions.isNotEmpty())
+                    askContactChoice("call", suggestions, null,
+                        prefix = "दोस्त, $name तो नहीं मिला। ")
+                else speak("दोस्त, contacts में $name नाम नहीं मिला")
             }
-            else -> {
-                val (foundName, number, _) = matches[0]
-                speak("ठीक है @NAME@, $foundName को call कर रही हूँ")
-                try {
-                    context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                } catch (e: Exception) { speak("Call लग नहीं पाई") }
-            }
+            // v5.6 CALL SAFETY (Manish: "बोले लगा नहीं, कहीं और लगा
+            // दिया"): direct dial ONLY on exact unique match.
+            // Multiple plausible matches -> ask which one (list).
+            // Single fuzzy/uncertain match -> ask confirmation.
+            // Never silently dial a guessed contact.
+            plausibleMatches(matches).size > 1 ->
+                askContactChoice("call", plausibleMatches(matches), null)
+            matches[0].third >= 90 -> dialContact(matches[0].first, matches[0].second)
+            else -> askContactChoice("call", listOf(matches[0]), null)
         }
     }
 
+    /** Matches close enough to the best that guessing could dial
+     *  the wrong person. */
+    private fun plausibleMatches(
+        matches: List<Triple<String, String, Int>>
+    ): List<Triple<String, String, Int>> {
+        if (matches.isEmpty()) return emptyList()
+        val top = matches[0].third
+        return matches.filter { it.third >= 55 && top - it.third <= 25 }.take(4)
+    }
+
+    private fun dialContact(foundName: String, number: String) {
+        speak("ठीक है @NAME@, $foundName को call कर रही हूँ")
+        try {
+            context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { speak("Call लग नहीं पाई") }
+    }
+
+    // ---- v5.6 contact disambiguation / confirmation ----
+    // Pending choice survives until Manish answers (हाँ / पहला /
+    // दूसरा / पूरा नाम / नहीं). A new unrelated command clears it.
+    private var pendingChoices: List<Triple<String, String, Int>>? = null
+    private var pendingChoiceAction: String = "call" // call | sms
+    private var pendingChoiceSms: String? = null
+
+    private fun askContactChoice(action: String,
+                                 choices: List<Triple<String, String, Int>>,
+                                 smsMessage: String?,
+                                 prefix: String = "") {
+        pendingChoices = choices
+        pendingChoiceAction = action
+        pendingChoiceSms = smsMessage
+        awaitingReply = true
+        val verb = if (action == "sms") "message भेजूँ" else "call करूँ"
+        if (choices.size == 1) {
+            speak("${prefix}क्या ${choices[0].first} को $verb? हाँ या नहीं बोलो")
+            return
+        }
+        val ordinals = listOf("पहला", "दूसरा", "तीसरा", "चौथा")
+        val dupNames = choices.groupBy { it.first.lowercase(Locale.ROOT) }
+            .filterValues { it.size > 1 }.keys
+        val list = choices.mapIndexed { i, c ->
+            val tail = if (c.first.lowercase(Locale.ROOT) in dupNames)
+                ", number ${c.second.filter { it.isDigit() }.takeLast(4)}" else ""
+            "${ordinals.getOrElse(i) { "${i + 1}" }} ${c.first}$tail"
+        }.joinToString(", ")
+        speak("${prefix}इस नाम के ${choices.size} contact मिले: $list। " +
+            "किसे $verb? पहला, दूसरा बोलो या पूरा नाम बोलो")
+    }
+
+    /** Consume Manish's answer to a pending contact choice.
+     *  Returns true if the utterance was the answer. */
+    private fun handleContactChoice(cmd: String): Boolean {
+        val choices = pendingChoices ?: return false
+        fun clear() { pendingChoices = null; pendingChoiceSms = null }
+        fun execute(choice: Triple<String, String, Int>) {
+            val action = pendingChoiceAction; val msg = pendingChoiceSms
+            clear()
+            if (action == "sms" && msg != null) {
+                pendingSms = choice.second to msg
+                awaitingReply = true
+                speak("${choice.first} को ये message भेजूँ? $msg । " +
+                    "भेजने के लिए बोलो, हाँ भेजो")
+            } else dialContact(choice.first, choice.second)
+        }
+        if (containsAny(cmd, "रहने दो", "मत करो", "मत लगाओ", "cancel",
+                "नहीं करना") ||
+            (choices.size == 1 && cmd.trim() in setOf("नहीं", "नही", "no"))) {
+            clear(); speak("ठीक है दोस्त, call नहीं किया"); return true
+        }
+        val ordinals = listOf(
+            listOf("पहला", "पहले", "पहली", "1", "one", "first"),
+            listOf("दूसरा", "दूसरे", "दूसरी", "2", "two", "second"),
+            listOf("तीसरा", "तीसरे", "तीसरी", "3", "three", "third"),
+            listOf("चौथा", "चौथे", "चौथी", "4", "four", "fourth"))
+        val tokens = cmd.split(" ").filter { it.isNotBlank() }
+        for (i in choices.indices) {
+            if (tokens.any { it in ordinals[i] }) { execute(choices[i]); return true }
+        }
+        if (containsAny(cmd, "हाँ", "हां", "yes", "करो", "लगाओ", "भेजो")) {
+            if (choices.size == 1) { execute(choices[0]); return true }
+            // "हाँ" alone with several matches is not a choice.
+            awaitingReply = true
+            speak("किसे? पहला, दूसरा बोलो या पूरा नाम बोलो"); return true
+        }
+        // Answer by name: token overlap with a choice's full name.
+        val heardTokens = normalizeName(cmd).split(" ").filter { it.length >= 3 }
+        if (heardTokens.isNotEmpty()) {
+            val scored = choices.map { c ->
+                val ct = normalizeName(c.first).split(" ").filter { it.length >= 3 }
+                c to heardTokens.count { h -> ct.any { levenshtein(h, it) <= 1 } }
+            }.filter { it.second > 0 }.sortedByDescending { it.second }
+            if (scored.isNotEmpty() &&
+                (scored.size == 1 || scored[0].second > scored[1].second)) {
+                execute(scored[0].first); return true
+            }
+        }
+        // Not an answer: new command takes over, pending choice drops.
+        clear()
+        return false
+    }
+
     /** Fuzzy bilingual contact search: returns (displayName, number, score) best first. */
-    private fun findContacts(name: String): List<Triple<String, String, Int>> {
+    private fun findContacts(name: String,
+                             relaxed: Boolean = false): List<Triple<String, String, Int>> {
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED)
             return emptyList()
         val queryNorm = normalizeName(name)
@@ -1473,15 +1738,22 @@ class CommandProcessor(private val context: Context) {
             while (cursor.moveToNext()) {
                 val display = cursor.getString(0) ?: continue
                 val number = cursor.getString(1) ?: continue
-                if (!seen.add(display.lowercase(Locale.ROOT))) continue
-                val score = nameScore(queryNorm, queryTokens, normalizeName(display))
-                if (score >= 40) scored.add(Triple(display, number, score))
+                // Same name with different numbers = separate choices
+                // Manish must pick between; exact duplicates collapse.
+                val key = display.lowercase(Locale.ROOT) + "|" +
+                    number.filter { it.isDigit() }.takeLast(10)
+                if (!seen.add(key)) continue
+                val score = nameScore(queryNorm, queryTokens,
+                    normalizeName(display), relaxed)
+                if (score >= if (relaxed) 22 else 40)
+                    scored.add(Triple(display, number, score))
             }
         }
-        return scored.sortedByDescending { it.third }.take(3)
+        return scored.sortedByDescending { it.third }.take(5)
     }
 
-    private fun nameScore(queryNorm: String, queryTokens: List<String>, contactNorm: String): Int {
+    private fun nameScore(queryNorm: String, queryTokens: List<String>,
+                          contactNorm: String, relaxed: Boolean = false): Int {
         if (contactNorm == queryNorm) return 100
         if (contactNorm.contains(queryNorm) || queryNorm.contains(contactNorm)) return 90
         val contactTokens = contactNorm.split(" ").filter { it.length >= 2 }
@@ -1495,7 +1767,11 @@ class CommandProcessor(private val context: Context) {
                     ct.startsWith(qt) || qt.startsWith(ct) -> 32
                     qt.length >= 3 && ct.length >= 3 && ct.substring(0, 3) == qt.substring(0, 3) -> 26
                     levenshtein(qt, ct) <= 1 -> 30
-                    levenshtein(qt, ct) <= 2 && qt.length >= 5 -> 22
+                    // Relaxed = suggestion tier for misheard names
+                    // ("Tikandal" -> Sikandar): only ever ASKED about,
+                    // never dialled without Manish's choice.
+                    levenshtein(qt, ct) <= 2 && qt.length >= 5 ->
+                        if (relaxed) 30 else 22
                     else -> 0
                 })
             }
@@ -1505,7 +1781,7 @@ class CommandProcessor(private val context: Context) {
         // v3.9: at least one token must really match (exact/prefix/1-edit).
         // Loose first-3-letters matches across many garbage tokens must
         // never invent a contact (प्रधानमंत्री -> Bahadur Yadav bug).
-        if (maxBest < 30) return 0
+        if (maxBest < if (relaxed) 22 else 30) return 0
         // Bonus when every query token matched something.
         if (queryTokens.all { qt -> contactTokens.any { levenshtein(qt, it) <= 2 || it.startsWith(qt) } })
             score += 10
@@ -1540,6 +1816,8 @@ class CommandProcessor(private val context: Context) {
             "मम्मी" to "mummy", "माँ" to "maa", "मां" to "maa", "पापा" to "papa",
             "भाई" to "bhai", "बहन" to "behen", "दोस्त" to "dost",
             "कुमार" to "kumar", "सिंह" to "singh", "यादव" to "yadav",
+            "सिकंदर" to "sikandar", "सिकन्दर" to "sikandar",
+            "अदव" to "yadav", "आदव" to "yadav", "जादव" to "yadav",
             "महतो" to "mahto", "देवी" to "devi", "प्रसाद" to "prasad")
         for ((k, v) in dict) s = s.replace(k, " $v ")
         s = transliterate(s)
@@ -1551,6 +1829,9 @@ class CommandProcessor(private val context: Context) {
             .replace("bh", "b").replace("dh", "d").replace("th", "t")
             .replace("sh", "s")
         s = Regex("(.)\\1+").replace(s, "$1") // collapse double letters
+        // Surname hearing variants: Adav/Jadav = Yadav (Manish 28 Dec).
+        s = s.split(" ").joinToString(" ") {
+            if (it == "adav" || it == "jadav" || it == "yadab") "yadav" else it }
         return s.replace(Regex("\\s+"), " ").trim()
     }
 
@@ -2625,11 +2906,27 @@ class CommandProcessor(private val context: Context) {
         if (name.isBlank() || message.isBlank()) {
             speak("समझ नहीं आया दोस्त, फिर से बोलो"); return
         }
-        val number = findContactNumber(name)
-        if (number == null) { speak("$name नाम का contact नहीं मिला"); return }
-        pendingSms = number to message
-        awaitingReply = true
-        speak("$name को ये message भेजूँ? $message । भेजने के लिए बोलो, Hey दोस्त हाँ भेजो")
+        // v5.6: same contact safety as call — multiple/fuzzy matches
+        // ask first, never message a guessed person.
+        val matches = findContacts(name)
+        when {
+            matches.isEmpty() -> {
+                val suggestions = findContacts(name, relaxed = true).take(4)
+                if (suggestions.isNotEmpty())
+                    askContactChoice("sms", suggestions, message,
+                        prefix = "दोस्त, $name तो नहीं मिला। ")
+                else speak("$name नाम का contact नहीं मिला")
+            }
+            plausibleMatches(matches).size > 1 ->
+                askContactChoice("sms", plausibleMatches(matches), message)
+            matches[0].third >= 90 -> {
+                pendingSms = matches[0].second to message
+                awaitingReply = true
+                speak("${matches[0].first} को ये message भेजूँ? $message । " +
+                    "भेजने के लिए बोलो, हाँ भेजो")
+            }
+            else -> askContactChoice("sms", listOf(matches[0]), message)
+        }
     }
 
     private fun doSendSms(number: String, message: String) {

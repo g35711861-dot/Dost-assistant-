@@ -870,7 +870,21 @@ class MainActivity : Activity() {
                 muteBeep(false)
                 val texts = results?.getStringArrayList(
                     SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
-                val best = texts.firstOrNull()?.trim().orEmpty()
+                val conf = results?.getFloatArray(
+                    SpeechRecognizer.CONFIDENCE_SCORES)
+                // v5.5: score every Google alternative (confidence +
+                // command keywords), never blindly take the first.
+                val kw = listOf("चालू", "बंद", "खोलो", "लगाओ", "बजाओ",
+                    "सुनाओ", "बताओ", "कॉल", "whatsapp", "youtube",
+                    "flashlight", "टॉर्च", "alarm", "गाना", "खबर",
+                    "कौन", "क्या", "कैसे")
+                val best = texts.mapIndexed { i, txt ->
+                    val c = conf?.getOrNull(i) ?: 0f
+                    val score = c * 100 + kw.count {
+                        txt.lowercase().contains(it) } * 25 +
+                        minOf(txt.length, 40)
+                    txt.trim() to score
+                }.maxByOrNull { it.second }?.first.orEmpty()
                 if (best.isBlank()) {
                     statusView.text = "🎤 कुछ सुनाई नहीं दिया — फिर दबाकर बोलो"
                     return
